@@ -1,0 +1,121 @@
+import { useCallback, useState } from 'react';
+
+import { useMediaSink } from '../../hooks/useMediaSink';
+
+import { Icon } from '../ui/Icon';
+import { Button } from '../ui/Button';
+import { initialsFromName } from '../../utils/displayName';
+
+/**
+ * One remote participant: what their camera looks like, and what their connection
+ * is doing — the same two facts a tile in any call app answers.
+ *
+ * The remote `MediaStream` is attached by assigning `srcObject`, never through an
+ * object URL: a URL is a second handle on a live stream, and forgetting to revoke
+ * one keeps a decoded track referenced after the person has left. Detaching on
+ * unmount is what makes "they left" mean the frame stops here too.
+ *
+ * `autoPlay` starts playback; audio is deliberately *not* muted on this element —
+ * hearing the other person is the feature. Where a browser still refuses to start
+ * playback with sound, the tile says so and offers the one tap that fixes it,
+ * rather than sitting on a black rectangle that looks like a broken call.
+ */
+
+const STATE_LABEL = {
+  new: 'Waiting for their browser',
+  connecting: 'Connecting…',
+  connected: 'Connected',
+  disconnected: 'Reconnecting…',
+  failed: 'The connection dropped',
+  closed: 'Closed',
+};
+
+export function PeerTile({ peer, compact = false }) {
+  const [needsGesture, setNeedsGesture] = useState(false);
+  const stream = peer.remoteStream;
+
+  // Attaching is shared with the lobby preview and the self tile; what is specific
+  // to a remote tile is *starting* playback with sound, which a browser may decline
+  // until the participant interacts. `play()` is only tried here, and its rejection
+  // is turned into a button rather than a console error — an unhandled rejection on
+  // a tile that is already playing would be noise nobody can act on.
+  const resume = useCallback(
+    (element) => {
+      const attempt = element.play?.();
+      if (!attempt) {
+        if (element.paused) setNeedsGesture(true);
+        return undefined;
+      }
+
+      attempt.then(() => setNeedsGesture(false)).catch(() => setNeedsGesture(true));
+      return () => attempt.catch(() => {});
+    },
+    []
+  );
+  const videoRef = useMediaSink(stream, resume);
+
+  const showVideo = Boolean(stream) && peer.hasVideo;
+  const label = STATE_LABEL[peer.state] ?? peer.state;
+
+  return (
+    <figure
+      className="relative flex h-full min-h-0 flex-col overflow-hidden rounded-xl bg-canvas ring-1 ring-inset ring-border-strong"
+      aria-busy={peer.state !== 'connected'}
+    >
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        aria-label={showVideo ? `Video from ${peer.displayName}` : undefined}
+        className={`h-full w-full flex-1 object-cover transition-opacity duration-200 ${showVideo ? 'opacity-100' : 'opacity-0'}`}
+      />
+
+      {!showVideo ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 text-center">
+          <span className="grid h-14 w-14 place-items-center rounded-full bg-surface-overlay text-base font-semibold text-ink ring-1 ring-border-strong">
+            {initialsFromName(peer.displayName)}
+          </span>
+          <p className="text-[12px] text-ink-muted" role="status">
+            {peer.hasAudio ? 'Their camera is off' : label}
+          </p>
+        </div>
+      ) : null}
+
+      <figcaption
+        className={`absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-canvas/90 to-transparent px-3 py-2 ${
+          compact ? 'text-[11.5px]' : 'text-[13px]'
+        }`}
+      >
+        <span className="truncate font-medium text-ink">{peer.displayName || 'A participant'}</span>
+        {!peer.hasAudio ? <Icon name="micOff" size={13} className="text-warning" title="Microphone off" /> : null}
+        {peer.state === 'connected' ? (
+          <Icon name="signal" size={13} className="ml-auto shrink-0 text-success" title={label} />
+        ) : (
+          <span className="ml-auto shrink-0 text-ink-muted">{compact ? null : label}</span>
+        )}
+      </figcaption>
+
+      {needsGesture && showVideo ? (
+        <div className="absolute inset-x-0 top-0 flex justify-center p-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              const attempt = videoRef.current?.play?.();
+              if (attempt) attempt.then(() => setNeedsGesture(false)).catch(() => {});
+              else setNeedsGesture(false);
+            }}
+          >
+            Start audio and video
+          </Button>
+        </div>
+      ) : null}
+
+      {peer.note ? (
+        <p className="absolute inset-x-0 top-0 px-3 py-1.5 text-[11.5px] text-warning" role="status">
+          {peer.note}
+        </p>
+      ) : null}
+    </figure>
+  );
+}

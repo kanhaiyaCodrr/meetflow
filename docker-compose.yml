@@ -1,0 +1,33 @@
+# Local MySQL for development. Only the database runs here — the API and client
+# are started with `npm run dev` so hot reload keeps working.
+#
+#   docker compose up -d db
+#   DATABASE_URL="mysql://meetnow:meetnow_dev_pw@127.0.0.1:3306/meetnow_dev"
+#
+# If MySQL is already installed locally, skip this file entirely.
+services:
+  db:
+    image: mysql:8.4
+    container_name: meetflow-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DBA_PASSWORD:-meetnow_root_pw}
+      MYSQL_DATABASE: meetnow_dev
+      MYSQL_USER: meetnow
+      MYSQL_PASSWORD: ${MEETNOW_PASSWORD:-meetnow_dev_pw}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      # Chat stores emoji-heavy free text; utf8mb4 above covers it.
+    ports:
+      - '127.0.0.1:3306:3306'
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD', 'mysqladmin', 'ping', '-h', '127.0.0.1', '-u', 'root', '-p${DBA_PASSWORD:-meetnow_root_pw}']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mysql-data:

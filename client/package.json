@@ -1,0 +1,40 @@
+{
+  "name": "meetflow-client",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint .",
+    "test:auth-flow": "node scripts/build-flow.mjs && node scripts/auth-flow.mjs",
+    "test:meeting-flow": "node scripts/build-flow.mjs && node scripts/meeting-flow.mjs",
+    "test:flows": "node scripts/build-flow.mjs && node scripts/auth-flow.mjs && node scripts/meeting-flow.mjs && node scripts/share-flow.mjs && node scripts/lobby-flow.mjs",
+    "test:share-flow": "node scripts/build-flow.mjs && node scripts/share-flow.mjs",
+    "test:lobby-flow": "node scripts/build-flow.mjs && node scripts/lobby-flow.mjs",
+    "check:scope": "node scripts/check-scope.mjs",
+    "check:scope:dist": "npm run build && node scripts/check-scope.mjs --dist",
+    "test:browser-flow": "node scripts/browser-flow.mjs"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.28.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.14.0",
+    "@tailwindcss/vite": "^4.0.6",
+    "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "0.25.12",
+    "eslint": "^9.18.0",
+    "eslint-plugin-react-hooks": "^5.0.0",
+    "eslint-plugin-react-refresh": "^0.4.14",
+    "globals": "^15.14.0",
+    "jsdom": "25.0.1",
+    "playwright": "^1.63.0",
+    "tailwindcss": "^4.0.6",
+    "vite": "^6.0.11"
+  }
+}

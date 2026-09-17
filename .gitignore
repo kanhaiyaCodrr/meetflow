@@ -1,0 +1,35 @@
+# --- Node ---
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.npm/
+
+# --- Builds ---
+client/dist/
+client/.vite/
+server/dist/
+*.tsbuildinfo
+
+# --- Secrets & local config (never commit these) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Editor / OS noise ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# --- Test / tool caches ---
+coverage/
+.eslintcache
+.cache/
+.prisma/
+
+# --- Local MySQL data when using docker-compose volumes ---
+mysql-data/
