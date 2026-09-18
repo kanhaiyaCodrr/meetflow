@@ -1,9 +1,12 @@
 # MeetFlow — Phase 7 report: a group call over a server relay
 
 **Date:** 2026-09-18 · **Baseline:** `a231f54` (`chore: track the Phase 6 source as it stands`) ·
-**State: nothing is committed.** Every line below is in the working tree, uncommitted and
-unpushed, so `git diff a231f54` shows the whole phase. That is deliberate — the brief said not
-to commit without reporting the result first, and the report is this file.
+**State: reported first, then committed.** Sections 1–7 above were written against the working
+tree and every figure in them comes from runs on that tree; the phase then became commit `6e746e8`
+on `main` (35 files), and this sentence is the follow-up commit that records it. Nothing was pushed
+and nothing can be — this repository has no remote — so `git diff a231f54 HEAD` is the whole phase
+for anyone reading later. The order is the one the brief asked for: no commit until the result had
+been reported.
 
 Phase 7 was scoped as: replace the tab-to-tab `BroadcastChannel` signalling transport with a
 Socket.IO gateway on the API's own HTTP server, and make the room a mesh instead of a 1:1 call —
