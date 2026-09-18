@@ -2,6 +2,7 @@
 
 const { asyncHandler } = require('../utils/asyncHandler');
 const { sendSuccess } = require('../utils/apiResponse');
+const logger = require('../utils/logger');
 const participantService = require('../services/participant.service');
 
 /**
@@ -27,6 +28,16 @@ const join = asyncHandler(async (req, res) => {
 /** Leave. Ending the call for everybody is a consequence, not a command. */
 const leave = asyncHandler(async (req, res) => {
   const result = await participantService.leaveRoom(req.params.code, req.user);
+
+  // The seat is gone, so the signalling room must not go on pretending this participant is
+  // reachable. Best-effort by design: the response the user gets is about their departure, and a
+  // realtime layer that throws must never turn a successful leave into a 500 in front of a
+  // participant who has already gone. The gateway's own sweep catches the case if this is missed.
+  try {
+    req.app.get('io')?.meetflow?.evictUser(req.params.code, req.user.id);
+  } catch (error) {
+    logger.warn('Signalling eviction after leave failed', { message: error.message });
+  }
 
   return sendSuccess(res, {
     message: result.left ? (result.ended ? 'You left — the meeting has ended' : 'You left the meeting') : 'You were not in this meeting',

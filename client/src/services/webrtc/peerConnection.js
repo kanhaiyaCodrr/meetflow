@@ -100,6 +100,10 @@ export function createPeer({
 
   // Deterministic on both ends: the smaller id is polite.
   const polite = String(selfId) < String(peerId);
+  // The polite half of a brand-new pair is the one that waits to be offered to, and the waiting is
+  // lifted the moment either side asks for a restart — otherwise the room's retry button would do
+  // nothing for exactly the half that is stuck waiting for somebody who is stuck waiting for it.
+  let deferFirstOffer = polite;
   const connection = new window.RTCPeerConnection({ iceServers: iceServers.length ? iceServers : undefined });
 
   const remoteStream = new MediaStream();
@@ -128,7 +132,7 @@ export function createPeer({
   };
 
   // `RTCSessionDescription` and `RTCIceCandidate` are live interface objects: they are
-  // not structured-cloneable, so handing one to a BroadcastChannel throws a
+  // not structured-cloneable, so handing one to a `BroadcastChannel` threw a
   // DataCloneError, and JSON.stringify'ing one for a socket would produce `{}`.
   // `toJSON()` on both returns exactly the plain shape their own constructors accept,
   // so what leaves here is data, and the far side rebuilds whatever it needs.
@@ -143,6 +147,13 @@ export function createPeer({
   };
 
   listen('negotiationneeded', async () => {
+    // Who speaks first. A pair built in the same instant has both halves negotiating, and a
+    // rollback — which is how perfect negotiation resolves that — resets the ICE agent that had
+    // just started gathering: the two end up holding complete descriptions and zero candidates, a
+    // call that looks negotiated and carries nothing. So the half that would roll back anyway says
+    // nothing until the other one has. Both sides reach the same verdict from the same two ids,
+    // which is why this is the politeness rule and not a roster, a timer or a coin.
+    if (deferFirstOffer && !connection.remoteDescription) return;
     try {
       makingOffer = true;
       await connection.setLocalDescription();
@@ -284,6 +295,8 @@ export function createPeer({
       if (closed) return false;
       if (manualRestartsUsed >= MANUAL_RESTART_LIMIT) return false;
       manualRestartsUsed += 1;
+      // Whoever asks for a restart goes first afterwards, including the half that was waiting.
+      deferFirstOffer = false;
       connection.restartIce();
       return true;
     },

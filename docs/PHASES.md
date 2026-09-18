@@ -17,9 +17,9 @@ deleted once Phase 6 gave the room route something to do.
 | 3 | Meeting creation and codes | **done** | `POST /api/meetings` with collision-safe unique codes, `GET /api/meetings`, code resolution, host link `/meet/CODE`, dashboard create/join/recent list |
 | 4 | Meeting URLs and QR codes | **done** | `PUBLIC_APP_URL`-derived meeting links, `GET /api/meetings/:code/share`, server-rendered QR (never stored), share block with copy / download / open, per-row sharing in Recent meetings |
 | 5 | Lobby / pre-join | **done** | `/meet/CODE` pre-join screen, `getUserMedia` self-view, camera/microphone toggles on `MediaStreamTrack.enabled`, display-name validation, per-state failure copy (denied, no device, busy, insecure origin, no API), guaranteed track release on leave/unmount, staging hand-off to `/meet/CODE/room` (that screen became the call in Phase 6) |
-| 6 | WebRTC 1:1 | **done** | the room: seat as REST (`:code/join`, `:code/leave`, `:code/beat`), `getUserMedia` → `RTCPeerConnection` → the other participant, SDP + trickled ICE over a pluggable signalling transport (`BroadcastChannel` today), remote `MediaStream` tiles, mute/camera controls, capacity of two, lifecycle in MySQL (`SCHEDULED → ACTIVE → ENDED`), guaranteed device release on every exit path |
-| 7 | Signaling and multi-participant | not started | Socket.IO gateway implementing the transport interface (rooms, `hello`/`signal`/`bye` as socket events), reconnect, mesh scaling beyond two, TURN |
-| 8 | Room UI and participants | not started | participant panel with host badge, grid for more than two tiles, speaking indicators — the 1:1 controls (mute, camera, leave, retry) shipped with Phase 6 |
+| 6 | WebRTC 1:1 | **done** | the room: seat as REST (`:code/join`, `:code/leave`, `:code/beat`), `getUserMedia` → `RTCPeerConnection` → the other participant, SDP + trickled ICE over a pluggable signalling transport (`BroadcastChannel` in this build — Phase 7 swapped that transport for a Socket.IO gateway), remote `MediaStream` tiles, mute/camera controls, capacity of two, lifecycle in MySQL (`SCHEDULED → ACTIVE → ENDED`), guaranteed device release on every exit path |
+| 7 | Signaling and multi-participant | **done** | Socket.IO gateway on the API's own port implementing the transport interface (`meeting:join`, `webrtc:signal`, `participant:state`, `meeting:leave`; `meeting:participants`, `participant:joined`/`:left`/`:state`), handshake authenticated by the access token and every event re-checked against a live MySQL seat, SDP relayed as data, presence separated from membership, capacity from `MEETING_MAX_PARTICIPANTS` (2–8, default 4) with the refusal wording to match, mesh measured at three and four in real Chromium, and a browser that loses its connection and gets it back. **TURN was not shipped here**: the relay publishes `WEBRTC_ICE_SERVERS` as configuration and this build carries STUN only — a reachable TURN server, with its own credential issue and expiry, stays Phase 13 (the plan listed it under 7 while it was still a guess) |
+| 8 | Room UI and participants | not started | participant panel, host badge, speaking indicators — the grid for more than two tiles arrived with Phase 7, and the mute/camera/leave/retry controls with Phase 6 |
 | 9 | Chat | not started | persisted messages, history, live delivery, unread state |
 | 10 | Screen sharing | not started | `getDisplayMedia`, `replaceTrack`, stop/restore, share indicator |
 | 11 | Meeting history | not started | join/leave timestamps, ended meetings, per-user history views |
@@ -65,13 +65,17 @@ Both are in `npm run test:browser-flow`, because neither is visible to a DOM tes
 
 ## What Phase 6 deliberately did not build
 
-- **No Socket.IO server for the room.** Signalling runs over a `BroadcastChannel`
-  between two tabs of one browser, behind the same transport interface a socket will
+- **No Socket.IO server for the room.** Signalling ran over a `BroadcastChannel`
+  between two tabs of one browser, behind the same transport interface a socket would
   implement: `send`, `announce`, `leave`, `close`, and four message kinds. Phase 7
-  swaps the transport and adds the gateway; `check:scope` fails if any socket client
+  swapped the transport and added the gateway; `check:scope` fails if any socket client
   code appears in `src` before then. This is the one honest limit of the current
   build: two *different* machines cannot call each other yet, and the room says so
   when a browser cannot reach anybody.
+  *Superseded by Phase 7, which did exactly this* — the gateway is §8, the scope gate
+  now demands the opposite (a `socket.io-client` import in exactly one file and no
+  `BroadcastChannel` left in the bundle), and the honest limit moved from "one browser"
+  to "one browser engine on one machine": see the Phase 7 section below.
 - **No signalling endpoint, no SDP in the database.** Offers, answers and candidates
   travel between browsers and are never persisted; REST owns membership only. A route
   that accepted SDP would turn the API into a relay nobody asked for.
@@ -81,6 +85,9 @@ Both are in `npm run test:browser-flow`, because neither is visible to a DOM tes
   per-meeting advisory lock so a four-way race cannot open a third seat
   (`test-room.sh` runs that race). A third participant is refused with
   `409 MEETING_FULL` and a sentence in the room, not a spinner.
+  *Phase 7 took the first of these three*: the mesh scales to `MEETING_MAX_PARTICIPANTS`
+  and the refusal now carries that number in its sentence — the lock, the status code and
+  the wording stayed. Screen sharing and chat are Phases 10 and 9 and are still absent.*
 - **No `GET /:code/participants`.** The roster arrives inside the join and leave
   responses, which is all the room needs; a read route for it belongs to the phase
   that shows a participant panel (Phase 8).
@@ -89,6 +96,42 @@ Both are in `npm run test:browser-flow`, because neither is visible to a DOM tes
   90-second liveness window, so a sleeping laptop keeps its seat briefly and a closed
   tab loses it. `pagehide` sends the leave with `keepalive`, which is the only
   emergency exit that still gets out.
+
+## What Phase 7 shipped, and what it did not
+
+**Shipped**: the Socket.IO gateway §8 describes (one HTTP server, one port, one
+namespace, one room per meeting, and no second authority — the seat checks it makes are
+against the same rows REST writes); `signalPolicy.js`, which validates the envelope and
+nothing inside it; `transports/socketIo.js`, the only file in the app allowed to import
+`socket.io-client`; presence as its own signal, so a dropped connection moves a tile's
+status line and not the roster; capacity as configuration (`MEETING_MAX_PARTICIPANTS`,
+2–8, default 4) with refusal wording to match; a mesh whose initiator rule is derived
+from the two ids rather than invented (`deferFirstOffer` — §7 says why); and a browser
+flow that seats three and four people and reads `getStats()` on both ends of every pair.
+
+**Not shipped, in the order a reader is most likely to ask:**
+
+- **No TURN, and no reachable STUN either.** `WEBRTC_ICE_SERVERS` is published as
+  configuration and nothing else; without a TURN server, two machines on different
+  networks have not been made to call. Phase 13. (The old row 7 listed TURN as a guess;
+  it moved rather than being quietly dropped.)
+- **No `meeting:ended` event.** An ending is read from the roster and the API's answer,
+  not from a push — lifecycle has one authority and the socket has another.
+- **No chat, no reactions, no `chat:*` events** (Phase 9); **no host privileges** — no
+  mute-somebody, no remove-somebody, no lock (Phase 8). `isHost` is already on the
+  roster and is used for nothing but the word in it.
+- **No recording, no media server, no simulcast.** The mesh is peer to peer; the
+  gateway has never seen a byte of media and cannot.
+- **No per-participant bandwidth control, no codec preference, no `stats` upload.**
+  `getStats()` is read where it is needed — the tile, and the development callout — and
+  never sent anywhere.
+
+**Tested on, and only on**: Chromium 141 (the Playwright 1.63 build) on Linux with
+`--use-fake-device-for-media-stream`, in up to five contexts of one browser on one
+machine, via `npm run test:browser-flow`; and the server half against real MariaDB
+through Prisma, via `npm run test:realtime`. Same-browser and cross-device WebRTC are
+the same protocol over different networks, and this build has been observed only over
+the first.
 
 ## Per-phase exit criteria
 
@@ -128,10 +171,11 @@ npm run test:rate        # limiter: what counts, what is exempt
 npm run test:meetings    # phase 3 acceptance, spawns its own API on :4300
 npm run test:share       # phase 4: decodes the QR pixels, checks the URL byte-for-byte
 npm run test:lobby       # phase 5: no new surface, nothing written, contract intact
-npm run test:room        # phase 6: seats, capacity race, liveness, lifecycle, ICE config
+npm run test:room        # phases 6–7: seats, capacity race, liveness, lifecycle, ICE config
+npm run test:realtime    # phase 7: handshake auth, per-room authority, opaque relay, presence
 
 cd ../client && npm run test:flows        # four journeys in JSDOM against :5173
-cd ../client && npm run test:browser-flow # two real Chromium tabs, media measured
+cd ../client && npm run test:browser-flow # real Chromium, up to 5 contexts: 3- and 4-way meshes, media measured
 curl -s localhost:4000/api/system/health | head -c 200   # expect "status":"ok"
 ```
 

@@ -7,40 +7,48 @@ A Google Meet–style video conferencing app built from scratch.
 | Frontend | React 18, Vite, React Router 6, Tailwind CSS v4, Axios            |
 | Backend  | Node 20, Express 4, REST controllers → services → Prisma          |
 | Database | **MySQL** via Prisma ORM (no MongoDB, no BaaS)                    |
-| Realtime | WebRTC media (Phase 6), Socket.IO signaling (Phase 7), TURN + SFU later |
+| Realtime | WebRTC media in a full mesh (Phases 6–7), Socket.IO signalling on the API's own port, TURN + SFU later |
 | Auth     | JWT + bcrypt, protected routes and APIs                           |
-| Join     | Code, URL (`/meet/ABC-X7K-P92`), QR scan, pre-join device check, 1:1 call |
-| Media    | Real WebRTC (`getUserMedia` → `RTCPeerConnection`), no relay yet  |
+| Join     | Code, URL (`/meet/ABC-X7K-P92`), QR scan, pre-join device check, calls of up to `MEETING_MAX_PARTICIPANTS` |
+| Media    | Real WebRTC (`getUserMedia` → `RTCPeerConnection`); signalling is relayed, media never is |
 
-**Current status: Phase 6 — a one-to-one call.** Registration, login, protected
+**Current status: Phase 7 — a group call over a server relay.** Registration,
+login, protected
 routes, session restore, meeting creation with unique codes, the host link
 (`/meet/ABC-X7K-P92`), code resolution, the dashboard's recent-meetings list, a
 scannable QR of that exact link, the pre-join screen at `/meet/:code` and the room at
-`/meet/:code/room` all work end to end against MySQL. Two participants in the same
+`/meet/:code/room` all work end to end against MySQL. Participants in the same
 meeting exchange audio and video *directly between their browsers* — `getUserMedia`
-into an `RTCPeerConnection`, ICE gathered and trickled, the far end's `MediaStream`
-attached to a tile — and the room states what it measured rather than what a call
-usually looks like: waiting alone, connecting, media flowing, a device that stopped.
+into one `RTCPeerConnection` per roommate, ICE gathered and trickled, the far end's
+`MediaStream` attached to a tile — while the descriptors that set those connections up
+travel through this API's Socket.IO gateway, which authorises every one of them against
+a live seat in MySQL and understands nothing about their contents. The room states what
+it measured rather than what a call usually looks like: waiting alone, connecting, media
+flowing, a device that stopped, a roommate whose browser is unreachable while her seat
+is not.
 The one line that reports bytes and decoded frames is `import.meta.env.DEV`
 scaffolding, absent from a production build.
 
 The room owns membership. Taking a seat is REST (`POST /api/meetings/:code/join`),
 not a socket event: the first seat starts the meeting, the last one out ends it, a
-seat is one `meeting_participants` row, and capacity is two — a third person is
-refused in words, with the reason and a way out. Signalling travels over a
-`BroadcastChannel` behind a transport interface, which is why two tabs of one browser
-can hold a real call today, and why Phase 7's Socket.IO room is a swap rather than a
-rewrite.
+seat is one `meeting_participants` row, and capacity is `MEETING_MAX_PARTICIPANTS`
+(2–8, default 4) — the next person is refused in words, with the configured number in
+the sentence and a way out. Signalling travels over the transport interface Phase 6
+left behind it, which is why Phase 7 was a swap: `useRoom`, `useRoomPeers` and
+`peerConnection.js` did not change shape, one file under
+`src/services/webrtc/transports/` did.
 
 Nothing is stored about devices or permissions: no device column, no permission
 record, no media, no transcripts. `npm run test:lobby` still asserts that a dozen
 lobby visits write zero rows; `npm run test:room` asserts that the only rows a call
 writes are people, and that the schema has nowhere else to put a call.
 
-Chat, screen sharing and group calls are Phases 8–10; nothing from those phases is
-stubbed or faked, and `npm run check:scope` measures the claim — `RTCPeerConnection`
-is constructed in exactly one file, `getUserMedia` is called in exactly one hook, and
-no socket, chat or display-capture code exists anywhere in `src`.
+Chat and screen sharing are Phases 9–10; nothing from those phases is stubbed or
+faked, and `npm run check:scope` measures the claim — `RTCPeerConnection` is
+constructed in exactly one file, `getUserMedia` is called in exactly one hook,
+`socket.io-client` is imported in exactly one file (the transport, so a second
+signalling path cannot appear alongside the first), and no chat or display-capture code
+exists anywhere in `src`.
 
 The development scaffolding (connection badge, diagnostics page, phase roadmap)
 is gated behind `import.meta.env.DEV`, so a production bundle contains neither the
@@ -59,6 +67,9 @@ meetflow/
 
 - Node.js **20.19+** or 22 (Prisma 6 + Vite 6 requirement)
 - MySQL 8.x (or MariaDB 10.6+) running locally, **or** `docker compose up -d db`
+- For the browser flow only: `cd client && npx playwright install chromium` — `playwright` is a
+  declared devDependency, but the Chromium build it drives lives outside the repo, and the flow
+  launches it with fake capture devices, so `test:browser-flow` cannot run without that step.
 
 ## First run
 
@@ -140,7 +151,8 @@ Real values live in `server/.env` and `client/.env.local`, both gitignored. The
 | server   | `npm run test:meetings`  | Phase 3 acceptance run; spawns its own API on :4300       |
 | server   | `npm run test:share`     | Phase 4 run; decodes the QR pixels to check the link        |
 | server   | `npm run test:lobby`     | Phase 5 run; no new surface, nothing written, contract intact |
-| server   | `npm run test:room`      | Phase 6 run; seats, capacity, liveness, lifecycle, ICE config |
+| server   | `npm run test:room`      | Phase 6–7 run; seats, capacity, liveness, lifecycle, ICE config |
+| server   | `npm run test:realtime`  | Phase 7 run; handshake auth, per-room authority, opaque relay, presence |
 | server   | `npm run check:drift`    | live database vs `schema.prisma`, non-zero exit on drift  |
 | server   | `npm run check:migrations` | replays `prisma/migrations` into a scratch DB and diffs  |
 | client   | `npm run test:auth-flow` | Phase 2 journey in JSDOM against the real proxy + API     |
@@ -148,11 +160,11 @@ Real values live in `server/.env` and `client/.env.local`, both gitignored. The
 | client   | `npm run test:share-flow` | share surface: QR, copy, download, blocked-image fallback  |
 | client   | `npm run test:lobby-flow` | lobby: preview, toggles, validation, denials, track release |
 | client   | `npm run test:flows`     | all four flows against one bundle build                    |
-| client   | `npm run test:browser-flow` | **two real Chromium tabs**: media measured arriving, both directions |
+| client   | `npm run test:browser-flow` | **real Chromium, up to five contexts**: a three- and four-way mesh, capacity, a dropped connection and its return |
 | client   | `npm run check:scope`    | proves WebRTC lives in one layer and no socket/chat/share code exists |
 | client   | `npm run check:scope:dist` | the same against the built bundle (builds first)         |
 
-## API surface (Phases 1–6)
+## API surface (Phases 1–7)
 
 ```
 GET  /health                 liveness only
@@ -180,7 +192,10 @@ GET  /api/system/webrtc-config   ICE servers + the room's own numbers (requires 
 ```
 
 Phase 6 added exactly those four routes, and no signalling one: media descriptors
-travel directly between the two browsers, while membership stays REST. The join route
+travel directly between browsers, while membership stays REST. Phase 7 added none
+either — its relay is a socket on the same HTTP server, and `test:room` asserts both
+halves of that: the API index names `/socket.io`, and no `/api/…offer|answer|candidate`
+route exists to be found. The join route
 is idempotent per account, which is what lets a reload of a live room retake the same
 seat instead of spending the meeting's last one. `npm run test:room` pins the payloads
 and the lifecycle; `npm run test:lobby` checks that the surface a real-time lobby might
@@ -201,7 +216,7 @@ token, never from the request body (`hostId` in a payload is a validation error,
 not an override). Codes are accepted as typed — `abc x7k p92`, `ABCX7KP92` — and stored
 uppercased and grouped as `ABC-X7K-P92`. Resolution returns no database ids, no emails and no
 participant data, and never starts or joins anything: the room itself is
-Phase 6.
+Phases 6 and 7.
 
 Responses always use one envelope so client code never branches on shapes:
 
@@ -224,6 +239,7 @@ Six tables, in `prisma/migrations/*_init` and `*_add_auth_sessions`:
 Media never touches MySQL. What a call stores is people: one row per seat, with a
 display name and join/leave times. Device state, permissions and chat text are stored
 nowhere — `messages` and `message_receipts` have had their shape since Phase 1 and are
-still written by nobody, because chat is Phase 8.
+still written by nobody: chat is Phase 9, and a gateway that also stored messages would be
+two authorities in one file.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and
 [docs/PHASES.md](docs/PHASES.md) for what each phase adds.

@@ -223,10 +223,16 @@ check(
   /only one here/i.test(body) && !/participants \(1\)/i.test(body),
   body.match(/You are the only one here[^.]*\./i)?.[0]?.slice(0, 72)
 );
+// Phase 6 had to add "this browser cannot reach anybody", because a `BroadcastChannel` does not
+// exist in JSDOM — and the room said it whether or not anything was actually wrong with the call.
+// Phase 7 removed the limitation, which leaves two properties worth pinning here: a lone participant
+// in a mesh room is reported as alone, and nothing complains about signalling in a room that has no
+// reason to. (Whether the transport is *really* socket.io, and whether a real outage is named, are
+// browser-flow properties: the readout this build deliberately does not ship is DEV-only.)
 check(
-  '…and says out loud what this browser cannot do, instead of pretending',
-  /cannot reach the other participant/i.test(body),
-  body.match(/[^.]*cannot reach the other participant[^.]*\./i)?.[0]?.slice(0, 96)
+  '…and it complains about signalling when, and only when, it has to',
+  !/could not reach this meeting|cannot open a signalling/i.test(body),
+  (body.match(/[^.]*(could not reach this meeting|cannot open a signalling)[^.]*\./i)?.[0] ?? 'no signalling complaint').slice(0, 96)
 );
 check('…no peer tile, because there is nobody to build one for', dom.window.document.querySelectorAll('video[aria-label^="Video from"]').length === 0, 'the participant is looking at their own preview');
 check('…a call bar, with real controls in it', Boolean(button(dom, /Leave call/i)) && Boolean(button(dom, /^Mute$/i)), 'the room is not a picture of a room');

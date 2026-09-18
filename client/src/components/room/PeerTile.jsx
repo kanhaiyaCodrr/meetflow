@@ -10,6 +10,14 @@ import { initialsFromName } from '../../utils/displayName';
  * One remote participant: what their camera looks like, and what their connection
  * is doing — the same two facts a tile in any call app answers.
  *
+ * The device icons prefer what *that participant reported* over what the stream looks like, and
+ * that is not a nicety. A muted sender stops sending frames without disabling the receiver's
+ * track, so `hasAudio` can only ever answer "does this stream carry an audio track" — in a
+ * two-person call the difference is invisible, and in a group of six it is a room full of people
+ * guessing who is talking. Where nobody has reported yet (`micOn === null`, which is every tile
+ * before the first state message arrives, and every browser too old to have sent one) the tile
+ * falls back to the media fact rather than inventing a red icon.
+ *
  * The remote `MediaStream` is attached by assigning `srcObject`, never through an
  * object URL: a URL is a second handle on a live stream, and forgetting to revoke
  * one keeps a decoded track referenced after the person has left. Detaching on
@@ -54,7 +62,14 @@ export function PeerTile({ peer, compact = false }) {
   );
   const videoRef = useMediaSink(stream, resume);
 
-  const showVideo = Boolean(stream) && peer.hasVideo;
+  const reported = (value, mediaFact) => (value === null || value === undefined ? !mediaFact : value === false);
+  const micOff = reported(peer.micOn, peer.hasAudio);
+  const camOff = reported(peer.camOn, peer.hasVideo);
+
+  // A reported "camera off" hides the picture even when frames exist: on a mesh, the last frame of
+  // a person who muted themselves is indistinguishable from a person whose video stalled, and a
+  // room that cannot tell those apart starts interrupting people who are not there.
+  const showVideo = Boolean(stream) && peer.hasVideo && !camOff;
   const label = STATE_LABEL[peer.state] ?? peer.state;
 
   return (
@@ -76,7 +91,7 @@ export function PeerTile({ peer, compact = false }) {
             {initialsFromName(peer.displayName)}
           </span>
           <p className="text-[12px] text-ink-muted" role="status">
-            {peer.hasAudio ? 'Their camera is off' : label}
+            {camOff ? (peer.hasVideo ? 'Their camera is off' : label) : label}
           </p>
         </div>
       ) : null}
@@ -87,7 +102,8 @@ export function PeerTile({ peer, compact = false }) {
         }`}
       >
         <span className="truncate font-medium text-ink">{peer.displayName || 'A participant'}</span>
-        {!peer.hasAudio ? <Icon name="micOff" size={13} className="text-warning" title="Microphone off" /> : null}
+        {micOff ? <Icon name="micOff" size={13} className="text-warning" title="Microphone off" /> : null}
+        {camOff && peer.hasVideo ? <Icon name="videoOff" size={13} className="text-warning" title="Camera off" /> : null}
         {peer.state === 'connected' ? (
           <Icon name="signal" size={13} className="ml-auto shrink-0 text-success" title={label} />
         ) : (

@@ -70,6 +70,20 @@ export function MeetingRoomPage() {
   const alone = room.roster.length <= 1;
   const blockedPeer = room.peers.find((peer) => peer.state === 'failed');
   const meetingCode = room.meeting?.code ?? code;
+  const capacity = room.meeting?.capacity ?? null;
+  /* Seated but unreachable, which since Phase 7 is a state a call can genuinely be in: their
+     socket dropped, their seat did not. Naming it is what stops "nobody answers" from reading as
+     "nobody is home", and the roster's own count is what makes the sentence true. */
+  const waitingFor = room.unreachable ?? [];
+  /* The grid is sized by the number of tiles, because 16:9 at two across already spends most of a
+     laptop's height. Height gives way per row — never width, which is what the aspect ratio is
+     protecting — and past four participants a third column costs less scrolling than a fourth row.
+     The self tile stays a picture-in-picture exactly as long as it is not needed in the grid. */
+  const tileCount = room.peers.length + (alone ? 1 : 0);
+  const gridCols = tileCount <= 1 ? 'sm:grid-cols-1' : tileCount <= 4 ? 'sm:grid-cols-2' : 'sm:grid-cols-3';
+  const tileHeight = tileCount > 2 ? 'max-h-[38vh]' : 'max-h-[62vh]';
+  const peerNames = (list, limit = 2) =>
+    list.length <= limit ? list.join(' and ') : `${list.slice(0, limit).join(', ')} and ${list.length - limit} more`;
   const leave = async () => {
     setLeaving(true);
     try {
@@ -131,15 +145,15 @@ export function MeetingRoomPage() {
           220px tall at 16:9 is 391px wide and a phone column is narrower than that.
           Measured on a 390px viewport: the picture overflowed by 53px.
         */}
-        <div className={`grid gap-2 ${room.peerCount > 1 ? 'sm:grid-cols-2' : 'sm:grid-cols-1'}`}>
+        <div className={`grid gap-2 ${gridCols}`}>
           {room.peers.map((peer) => (
-            <div key={peer.id} className="aspect-video max-h-[62vh] min-h-[120px]">
+            <div key={peer.id} className={`aspect-video ${tileHeight} min-h-[120px]`}>
               <PeerTile peer={peer} />
             </div>
           ))}
 
           {alone ? (
-            <div className="aspect-video max-h-[62vh] min-h-[120px]">
+            <div className={`aspect-video ${tileHeight} min-h-[120px]`}>
               <SelfTile media={media} displayName={intent.displayName} />
             </div>
           ) : null}
@@ -156,22 +170,32 @@ export function MeetingRoomPage() {
 
       {alone ? (
         <p className="text-center text-[13px] text-ink-muted" role="status">
-          You are the only one here. Give the code <span className="font-mono text-ink">{meetingCode}</span> to the person you
-          want to talk to — their link opens the same room.
+          You are the only one here. Give the code <span className="font-mono text-ink">{meetingCode}</span> to the people you
+          want to talk to — their link opens the same room{capacity ? `, and up to ${capacity} of you can be in it at a time` : ''}.
         </p>
       ) : blockedPeer ? (
         <p className="text-center text-[13px] text-warning" role="status">
           The connection to {blockedPeer.displayName || 'the other participant'} could not be opened
           {blockedPeer.note ? `: ${blockedPeer.note}` : ''}. Retry from the bar below, or leave and join again.
         </p>
+      ) : waitingFor.length > 0 ? (
+        <p className="text-center text-[13px] text-ink-muted" role="status">
+          {peerNames(waitingFor, 1)} {waitingFor.length === 1 ? 'is' : 'are'} still in this meeting, but their browser is not
+          connected. Their seat is safe and this clears the moment their connection returns.
+        </p>
       ) : room.connectedCount === 0 ? (
         <p className="text-center text-[13px] text-ink-muted" role="status">
-          Connecting to {room.peers[0]?.displayName ?? 'the other participant'}…
+          Connecting to {peerNames(room.peers.map((peer) => peer.displayName).filter(Boolean), 1) || 'the other participant'}
+          {room.peerCount > 1 ? ` and ${room.peerCount - 1} more` : ''}…
         </p>
       ) : (
         <p className="flex items-center justify-center gap-1.5 text-center text-[12.5px] text-success" role="status">
           <Icon name="check" size={13} />
-          {room.receivingCount > 0 ? 'Audio and video are flowing' : 'Connected — waiting for their media'}
+          {room.receivingCount > 0
+            ? room.peerCount > 1
+              ? `Audio and video are flowing from ${room.receivingCount} of ${room.peerCount}`
+              : 'Audio and video are flowing'
+            : 'Connected — no media has arrived yet'}
         </p>
       )}
 
@@ -222,15 +246,26 @@ function kb(bytes) {
 }
 
 function DevCallDiagnostics({ room }) {
-  const peer = room.peers[0];
-  const stats = peer?.stats;
-
+  /* One line per peer, because with a mesh "is media flowing" is no longer one question — and a
+     readout that answers it for `peers[0]` only is how a partially connected call gets reported as
+     working. Every figure here is `getStats` on that peer's own connection. */
   return (
-    <p className="rounded-lg bg-surface-raised px-3 py-2 font-mono text-[11px] text-ink-faint" data-dev="call-diagnostics">
-      webrtc: {room.webRtcSupported ? 'supported' : 'unavailable'} · signalling: {room.signalling.kind ?? 'none'} · peers:{' '}
-      {room.peerCount} ({room.connectedCount} connected) · video in: {stats ? kb(stats.videoBytes) : '—'} /{' '}
-      {stats?.framesDecoded ?? 0} frames · audio in: {stats ? kb(stats.audioBytes) : '—'} · seat: {room.beatAt ? 'live' : '—'}
-    </p>
+    <div className="space-y-1 rounded-lg bg-surface-raised px-3 py-2 font-mono text-[11px] text-ink-faint" data-dev="call-diagnostics">
+      <p>
+        webrtc: {room.webRtcSupported ? 'supported' : 'unavailable'} · signalling: {room.signalling.kind ?? 'none'}
+        {room.signalling.kind && !room.signalling.available ? ' (not admitted)' : ''} · peers: {room.peerCount} (
+        {room.connectedCount} connected) · reachable: {room.peerCount}/{room.peerCount + (room.unreachable?.length ?? 0)} ·
+        seat: {room.beatAt ? 'live' : '—'}
+      </p>
+      {room.peers.map((peer) => (
+        <p key={peer.id} data-dev={`peer-${peer.id.slice(0, 8)}`}>
+          {peer.displayName || 'Guest'} · {peer.state} · {peer.micOn === false ? 'mic off' : peer.micOn ? 'mic on' : 'mic ?'} ·{' '}
+          {peer.camOn === false ? 'cam off' : peer.camOn ? 'cam on' : 'cam ?'} · video in:{' '}
+          {peer.stats ? kb(peer.stats.videoBytes) : '—'} / {peer.stats?.framesDecoded ?? 0} frames · audio in:{' '}
+          {peer.stats ? kb(peer.stats.audioBytes) : '—'}
+        </p>
+      ))}
+    </div>
   );
 }
 

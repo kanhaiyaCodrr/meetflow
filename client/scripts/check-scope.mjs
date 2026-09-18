@@ -4,7 +4,9 @@
  *
  * Phase 5's version of this file proved an absence: no WebRTC anywhere. Phase 6
  * ships real WebRTC, so the gate's job changed shape — it now proves **confinement**
- * and the absences that must survive it. Both are measurable, and both can fail:
+ * and the absences that must survive it. Both are measurable, and both can fail. Phase 7 moved
+ * the signalling transport from a shared channel to a socket, which changes item 4 below from an
+ * absence into a confinement rule of exactly the same shape — one owner, not zero owners:
  *
  *   1. the peer-connection APIs exist, but only inside `src/services/webrtc/`, and
  *      `RTCPeerConnection` is constructed in exactly one file;
@@ -12,7 +14,7 @@
  *      acquisition are injected into it, which is what an SFU can rely on later;
  *   3. `getUserMedia` still has exactly one owner, and no other `mediaDevices`
  *      member is touched (screen sharing and device enumeration are later phases);
- *   4. no signalling endpoint is called over REST, no socket client exists, and the
+ *   4. no signalling is called over REST, exactly one file opens the socket, and the
  *      lobby never enters a room;
  *   5. the shipped bundle contains a real `RTCPeerConnection` and none of the
  *      development scaffolding.
@@ -154,9 +156,23 @@ check('exactly one file constructs an RTCPeerConnection', filesOf(constructors).
 check('…and nothing outside it tries', find('new\\s+(window\\.)?RTCPeerConnection', { except: WEBRTC_LAYER }).length === 0, 'the seam an SFU is inserted through has one edge');
 check('the WebRTC layer performs no HTTP of its own', find('fetch\\(|axios|XMLHttpRequest|WebSocket', { only: WEBRTC_LAYER }).length === 0, 'transports are injected, not imported');
 check('…and never touches a device directly', find('mediaDevices|getUserMedia|getDisplayMedia', { only: WEBRTC_LAYER }).length === 0, 'tracks are handed in by the hook that owns them');
-check('no signalling transport client exists yet', find('socket\\.io|io\\.connect|from\\s+[\'"]socket|new WebSocket|EventSource|navigator\\.mediaCapabilities').length === 0, show(find('socket\\.io|new WebSocket|EventSource')) || 'no socket.io, no WebSocket, no EventSource');
-const scaffoldingTransport = find('socket\\.io|io\\.connect|new WebSocket|EventSource', { includeScaffolding: true }).filter((hit) => !LISTED_AS_DEV_ONLY.includes(hit.file));
-check('…the dev probes stay confined to the two declared files', scaffoldingTransport.length === 0, show(scaffoldingTransport) || 'nothing even in scaffolding');
+/* Phase 6 could promise "no socket client exists". Since Phase 7 that is untrue and uninteresting;
+ * the property that still protects a call is that exactly ONE file talks to the signalling server,
+ * and that it is the transport the WebRTC layer injects rather than a path a component picked up on
+ * the way. Two owners of one meeting's signalling is not redundancy — it is two negotiation
+ * sequences for the same pair, each ignoring the other, and a mesh cannot converge on that. */
+const TRANSPORT_FILE = 'src/services/webrtc/transports/socketIo.js';
+const socketHits = find('socket[.]io|io[(][{]');
+const socketFiles = filesOf(socketHits);
+check('exactly one file opens the signalling socket', socketFiles.join('|') === TRANSPORT_FILE, show(socketHits) || 'there is no transport at all');
+check('…and it is inside the WebRTC layer, not beside it', socketFiles.length > 0 && socketFiles.every((file) => file.startsWith(WEBRTC_LAYER)), `${TRANSPORT_FILE} is the seam an SFU replaces`);
+// A transport that could open its own raw socket has two bosses: the engine.io client it was handed
+// and a connection nobody authorised, throttled or cleaned up.
+const rawTransport = find('new[ ]WebSocket|EventSource|navigator[.]mediaCapabilities');
+check('no raw WebSocket, EventSource or media probe behind the transport', rawTransport.length === 0, show(rawTransport) || 'the engine stays inside the client library');
+const scaffoldingTransport = find('socket[.]io|io[(][{]', { includeScaffolding: true })
+  .filter((hit) => !LISTED_AS_DEV_ONLY.includes(hit.file) && hit.file !== TRANSPORT_FILE);
+check('…every other socket reference is a dev-only probe in the two declared files', scaffoldingTransport.length === 0, show(scaffoldingTransport) || 'nothing even in scaffolding');
 
 // Invocation, not mention: `describeMediaSupport` tests for the function's existence
 // before promising anything to the UI, and that reference is not a device request.
@@ -180,16 +196,33 @@ check('the lobby never enters a room', !readFileSync(path.join(clientRoot, 'src/
 
 console.log('\n=== 2. later-phase features are still not here ===');
 check('no chat UI or data path', find('sendMessage|/api/[a-z/]*messages|ChatPanel|MessageList|onTyping').length === 0, show(find('sendMessage|/api/[a-z/]*messages|ChatPanel|MessageList|onTyping')));
-check('no room participant grid, mute-all or layout code', find('muteAll|pinParticipant|gridLayout|SpeakerView|raiseHand').length === 0);
+// A *grid* of tiles is Phase 7's UI and it exists. What must not exist are the group-call controls
+// that address somebody else: muting a participant, pinning a view, raising a hand. All of those
+// need a client that can act on other people's media, which is precisely what this phase did not
+// build — every participant still controls only their own tracks, and no tile can be ordered about.
+check('no mute-all, pinning, hand-raising or speaker-view control', find('muteAll|pinParticipant|gridLayout|SpeakerView|raiseHand').length === 0);
 check('no canvas drawing (a fake preview would need one)', find("createElement\\('canvas'\\)|toDataURL|getContext\\(").length === 0);
 check('no recording, snapshot or device-picker surface', find('MediaStreamTrackProcessor|SurfaceEnumerator|setSinkId|applyConstraints\\(\\{?\\s*\\{?\\s*(deviceId|facingMode)').length === 0);
 
 console.log('\n=== 3. dependencies stayed put ===');
 const pkg = JSON.parse(readFileSync(path.join(clientRoot, 'package.json'), 'utf8'));
 const deps = Object.keys(pkg.dependencies ?? {});
-const ALLOWED = ['axios', 'react', 'react-dom', 'react-router-dom'];
-check('runtime dependencies are still exactly the Phase 1 set', deps.slice().sort().join(',') === ALLOWED.join(','), deps.join(', ') || 'none');
-check('no webrtc/socket/qr/media library was added', !/socket|webrtc|mediasoup|fluent-ffmpeg|webrtc-adapter|zxing|qrcode|html5-qrcode|getusermedia/i.test([...deps, ...Object.keys(pkg.devDependencies ?? {})].join(',')), Object.keys(pkg.devDependencies ?? {}).join(', ') || 'no dev deps');
+const ALLOWED = ['axios', 'react', 'react-dom', 'react-router-dom', 'socket.io-client'];
+check(
+  'runtime dependencies are the Phase 1 set plus the one signalling client',
+  deps.slice().sort().join(',') === ALLOWED.join(','),
+  deps.join(', ') || 'none'
+);
+/* `socket.io-client` is allowed by name and nothing like it is: no SFU (mediasoup), no adapter shim,
+ * no media or QR library. The dependency list is where a phase's scope stops being a paragraph —
+ * the transport moved, the media path did not, and an SFU stays a later phase's decision rather than
+ * a package installed now "because it will be needed". */
+const FORBIDDEN = /mediasoup|fluent-ffmpeg|webrtc-adapter|zxing|qrcode|html5-qrcode|getusermedia|werift/i;
+const allDeps = [...deps, ...Object.keys(pkg.devDependencies ?? {})];
+const forbidden = allDeps.filter((name) => FORBIDDEN.test(name));
+check('no webrtc/SFU/QR/media library was added', forbidden.length === 0, forbidden.join(', ') || `${allDeps.length} dependencies, none of them a media or SFU library`);
+const realtimeDeps = allDeps.filter((name) => /socket/i.test(name));
+check('…and the only realtime package in the manifest is the client', realtimeDeps.join(',') === 'socket.io-client', realtimeDeps.join(', ') || 'none');
 
 console.log('\n=== 4. nothing from the dev scaffolding ships ===');
 const distDir = path.join(clientRoot, 'dist');
@@ -200,7 +233,10 @@ if (!existsSync(path.join(distDir, 'index.html'))) {
 } else {
   const bundle = execFileSync('sh', ['-c', "cat dist/assets/*.js | tr -d '\\n'"], { cwd: clientRoot, encoding: 'utf8' });
   const absences = [
-    ['socket.io client', /socket\.io|io\.connect/],
+    // Phase 6's transport, read off the artifact rather than off the source: the same-browser
+    // channel is *gone*, not kept as a fallback. That is the difference between one signalling path
+    // and two, and it is the claim the phase makes about not running both at once.
+    ['the BroadcastChannel transport Phase 6 used', /BroadcastChannel/],
     ['getDisplayMedia', /getDisplayMedia/],
     ['Diagnostics route or copy', /\/diagnostics|API Connected|What this page proofs/],
     ['roadmap or phase label', /Phase \d+ ·|ROADMAP/],
@@ -214,7 +250,8 @@ if (!existsSync(path.join(distDir, 'index.html'))) {
   const present = [
     ['a real RTCPeerConnection', /RTCPeerConnection/],
     ['negotiation on both roles', /iceGatheringState|restartIce/],
-    ['the signalling channel', /BroadcastChannel/],
+    ['the Socket.IO signalling client', /socket[.]io|engine[.]io/],
+    ['the room events the gateway answers', /meeting:join|webrtc:signal|participant:state/],
     ['leaving when the tab closes', /pagehide/],
   ];
   for (const [label, re] of present) {

@@ -27,10 +27,17 @@ if [ -n "${1:-}" ]; then
 else
   PORT="${ROOM_TEST_PORT:-4530}"
   BASE="http://127.0.0.1:$PORT"
+  # Capacity is pinned to 2 for this suite on purpose: it predates the mesh and asserts the 1:1
+  # numbers, and MEETING_MAX_PARTICIPANTS is what makes that a configuration rather than a
+  # property of the code. test-realtime.mjs runs the same service at 4 to prove the other half.
   # A turn: entry carrying a credential, so the two config endpoints can be told
   # apart by what each one is allowed to say about it.
+  # (Comments belong above an assignment chain, never inside it: a comment between a backslash
+  # continuation and its command is absorbed into the line it continues, and the variables
+  # quietly stop being variables — which is how three ICE checks once failed for no reason in the
+  # code. The suite is only meaningful if the process it spawns is configured as written.)
   WEBRTC_ICE_SERVERS='[{"urls":["stun:meetflow.test:3478"]},{"urls":"turn:relay.meetflow.test:3478","username":"room-user","credential":"s3cr3t-turn-9f2c"}]' \
-  AUTH_RATE_LIMIT_MAX=80 PORT="$PORT" node src/server.js > /tmp/room-test-api.log 2>&1 &
+  MEETING_MAX_PARTICIPANTS=2 AUTH_RATE_LIMIT_MAX=80 PORT="$PORT" node src/server.js > /tmp/room-test-api.log 2>&1 &
   SRV=$!
   trap '[ -n "$SRV" ] && kill "$SRV" 2>/dev/null' EXIT
   for _ in $(seq 1 80); do curl -s -o /dev/null "$BASE/api/system/health" && break; sleep 0.25; done
@@ -166,16 +173,16 @@ check "a second join answers 200, not a new seat" 200 "$s"
 check "…flagged as a rejoin" true "$(field '.data.rejoined')" "reload, retry and second tab all land here"
 AFTER=$(dbjson 'await p.meetingParticipant.count({where:{meeting:{code:process.env.CODE}}})')
 check "…and the table did not grow" "$BEFORE" "$AFTER" "$BEFORE -> $AFTER rows for this meeting"
-check "…with exactly one live seat" 1 "$(dbjson 'await p.meetingParticipant.count({where:{meeting:{code:process.env.CODE},leftAt:null}})')" "a flaky network cannot spend a 1:1 meeting's capacity on ghosts"
+check "…with exactly one live seat" 1 "$(dbjson 'await p.meetingParticipant.count({where:{meeting:{code:process.env.CODE},leftAt:null}})')" "a flaky network cannot spend a meeting's capacity on ghosts"
 check "…and no extra session was minted" 1 "$(dbjson 'await p.refreshToken.count({where:{user:{email:process.env.EMAIL_H}}})')" "the room reuses the login that already exists"
 check "…and it is still the same row" "$PID" "$(field '.data.participant.id')" "identity across a reload, so peer state can survive one"
 
 echo
-echo "=== 4. 1:1 capacity, and the race that tries to beat it ==="
+echo "=== 4. capacity (2, because that is what this run configures), and the race that tries to beat it ==="
 s=$(code -X POST "$BASE/api/meetings/$CODE/join" -H "$AUTH_G" -H "$JSON" -d '{"displayName":"Room Guest"}')
 check "the second person takes the last seat" 201 "$s" "role=$(field '.data.participant.role')"
 check "…as a PARTICIPANT" PARTICIPANT "$(field '.data.participant.role')" "role comes from who organised the meeting"
-check "…and is told exactly one peer to connect to" 1 "$(jsonlen "$(field '.data.peers')")" "the 1:1 rule, visible in the payload"
+check "…and is told exactly one peer to connect to" 1 "$(jsonlen "$(field '.data.peers')")" "with capacity 2 configured, one roommate is arithmetic, not a rule in the code"
 check "…whose name is the host's" "Room Host" "$(field '.data.peers[0].displayName')" "the tile label before any media arrives"
 check "…and the roster is both of them" 2 "$(jsonlen "$(field '.data.roster')")"
 check "…marking which row is mine" 1 "$(field '.data.roster' | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s||"[]");console.log(r.filter(x=>x.isSelf).length)})')" "self and peer without matching on names"
@@ -183,7 +190,8 @@ check "…peers never include myself" 0 "$(field '.data.peers' | node -e 'let s=
 s=$(code -X POST "$BASE/api/meetings/$CODE/join" -H "$AUTH_X" -H "$JSON" -d '{"displayName":"Late Stranger"}')
 check "a third person is refused" 409 "$s" "$(field '.error.message')"
 check "…with a code the client can branch on" MEETING_FULL "$(field '.error.code')" "a room-specific refusal, not a generic 500"
-check "…naming its capacity" 2 "$(field '.error.details.capacity')" "so the UI can say 'two people at a time'"
+check "…naming its capacity" 2 "$(field '.error.details.capacity')" "the refusal quotes the configured number, not a string the client guesses"
+check "…and the message says that number out loud" "holds 2 people at a time" "$(field '.message' | grep -o 'holds [0-9]* people at a time')" "copy and policy read the same value"
 check "…and it wrote no seat for the stranger" 0 "$(dbjson 'await p.meetingParticipant.count({where:{meeting:{code:process.env.CODE},user:{email:process.env.EMAIL_X}}})')"
 s=$(code -H "$AUTH_H" "$BASE/api/meetings/$CODE")
 check "…the meeting survives the refusal" ACTIVE "$(field '.data.status')" "a rejection cannot end somebody else's call"
@@ -390,7 +398,7 @@ for p in "presence" "devices" "media/permissions" "lobby/resolve" "webrtc/relay"
   check "…and /api/$p is still absent" 404 "$s" "$(field '.error.code')"
 done
 s=$(code -H "$AUTH_H" "$BASE/api/system/meta")
-check "meta advertises phase 6" 6 "$(field '.data.phase')"
+check "meta advertises phase 7" 7 "$(field '.data.phase')"
 EXPECTED_EP="/api/auth/login /api/auth/logout /api/auth/me /api/auth/refresh /api/auth/register /api/meetings /api/meetings/:code /api/meetings/:code/beat /api/meetings/:code/join /api/meetings/:code/leave /api/meetings/:code/share /api/system/config /api/system/db/tables /api/system/health /api/system/meta /api/system/webrtc-config"
 ACTUAL_EP=$(field '.data.endpoints' | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{console.log(JSON.parse(s).sort().join(" "))})')
 check "meta's endpoint list is exactly the live surface" "$EXPECTED_EP" "$ACTUAL_EP" "the hand-kept list is now machine-checked, so it cannot drift quietly"
@@ -398,7 +406,11 @@ check "…16 of them" 16 "$(field '.data.endpoints' | node -e 'let s="";process.
 API_INDEX=$(curl -s "$BASE/api/")
 check "the API index advertises the room" "yes" "$(printf '%s' "$API_INDEX" | grep -q '/api/meetings/:code/join (POST)' && echo yes)"
 check "…and the ICE config line" "yes" "$(printf '%s' "$API_INDEX" | grep -q 'webrtc-config' && echo yes)"
-check "…without promising realtime over a socket" "0" "$(printf '%s' "$API_INDEX" | grep -ci 'socket\|realtime' || true)" "signalling is Phase 7 and the surface says so"
+# Phase 7 kept its promise in a specific shape: the socket is *named* by the index, and no REST
+# signalling route was invented to go with it. The second half is the one that matters — a
+# `/signal` endpoint would mean two ways to move an offer, and two ways to be authorised for one.
+check "…naming the socket transport it now has" 1 "$(printf '%s' "$API_INDEX" | grep -co '/socket.io')" "discoverable without being a REST route"
+check "…and adding no REST signalling route beside it" 0 "$(printf '%s' "$API_INDEX" | grep -ci '"/api/meetings/:code/[^"]*signal\|/api/realtime' || true)" "membership stayed the only way in, and the socket stayed the only way out"
 s=$(code -X POST "$BASE/api/auth/login" -H "$JSON" -d "{\"email\":\"$EMAIL_H\",\"password\":\"wrong wrong wrong\"}")
 check "a bad password is still 401" 401 "$s" "code=$(field '.error.code')" "opening a room did not loosen auth"
 

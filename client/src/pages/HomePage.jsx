@@ -96,7 +96,7 @@ const STACK = [
   {
     title: 'Data & realtime',
     icon: 'database',
-    lines: ['MySQL (Prisma ORM)', 'bcrypt + JWT sessions', 'Socket.IO on the same origin', 'WebRTC planned, not faked'],
+    lines: ['MySQL (Prisma ORM)', 'bcrypt + JWT sessions', 'Socket.IO on the same origin', 'WebRTC audio/video between browsers'],
   },
 ];
 
@@ -106,9 +106,9 @@ const ROADMAP = [
   { phase: 3, label: 'Create meeting + unique codes', state: 'done' },
   { phase: 4, label: 'Meeting URLs and QR join codes', state: 'done' },
   { phase: 5, label: 'Lobby: device preview and permissions', state: 'done' },
-  { phase: 6, label: 'WebRTC 1:1 audio/video', state: 'next' },
-  { phase: 7, label: 'Socket.IO signaling, multiple participants', state: 'planned' },
-  { phase: 8, label: 'Room UI, participant grid and controls', state: 'planned' },
+  { phase: 6, label: 'WebRTC 1:1 audio/video', state: 'done' },
+  { phase: 7, label: 'Socket.IO signaling, multiple participants', state: 'done' },
+  { phase: 8, label: 'Room UI, participant grid and controls', state: 'next' },
   { phase: 9, label: 'Real-time meeting chat', state: 'planned' },
   { phase: 10, label: 'Screen sharing', state: 'planned' },
   { phase: 11, label: 'Meeting history and analytics', state: 'planned' },

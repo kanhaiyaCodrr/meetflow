@@ -244,7 +244,7 @@ check "list -> 200 with the meeting in it" "yes" "$(grep -c -- "$CODE" "$BODY" |
 check "…limit is echoed in the envelope meta" 3 "$(field '.meta.limit')" "the envelope's own meta, not a data field"
 s=$(code -H "$AUTH_A" "$BASE/api/meetings?limit=0"); check "limit=0 still rejected" 400 "$s" "$(field '.error.code')"
 s=$(code "$BASE/api/system/health"); check "health -> 200" 200 "$s" "db=$(field '.data.database.status')"
-s=$(code "$BASE/api/system/meta"); check "meta reports phase 6" 6 "$(field '.data.phase')" "the number the room bumped, nothing else"
+s=$(code "$BASE/api/system/meta"); check "meta reports phase 7" 7 "$(field '.data.phase')" "the number the realtime transport bumped, nothing else"
 check "…advertises the room routes Phase 6 added" "yes" "$(grep -c '"/api/meetings/:code/join"' "$BODY" | awk '{print ($1>0)?"yes":"no"}')" "what exists is what is listed"
 check "…and no lobby, device or permission route is advertised" "yes" "$(grep -ciE 'lobby|permission|/devices|presence' "$BODY" | awk '{print ($1==0)?"yes":"no"}')" "the meta cannot dream up a surface"
 check "…the lobby reads nothing new from it either" "yes" "$(grep -ciE 'camera|microphone|getUserMedia' "$BODY" | awk '{print ($1==0)?"yes":"no"}')" "no device vocabulary in the API description"

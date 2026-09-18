@@ -13,11 +13,13 @@
  *
  * Two rules carry the weight of the phase:
  *
- * - **Capacity is measured, not assumed.** Phase 6 is 1:1, so a third joiner is
- *   refused. Because that is the first invariant in this app that two concurrent
- *   requests can break, the join path takes a row lock on the meeting
- *   (`SELECT … FOR UPDATE`) and counts inside that transaction. A unique index stops
- *   one user double-joining; only the lock stops two users overfilling the room.
+ * - **Capacity is measured, not assumed.** A joiner past `config.room.capacity` is
+ *   refused. Because that is the first invariant in this app that concurrent requests
+ *   can break, the join path takes a row lock on the meeting
+ *   (`GET_LOCK`, the MySQL equivalent of `SELECT … FOR UPDATE` on this row) and counts
+ *   inside that transaction. A unique index stops one user double-joining; only the
+ *   lock stops N users overfilling the room at once — which is what a group call makes
+ *   likely, since N people can press the same link at the same second.
  * - **A dead tab must not occupy a seat forever.** There is no socket to notice a
  *   disconnect yet, so a participant counts as present only while their heartbeat is
  *   recent. Without that, a crash or a closed tab would lock a meeting permanently.
@@ -26,13 +28,19 @@
 const { Prisma } = require('@prisma/client');
 
 const { prisma } = require('../config/prisma');
+const { config } = require('../config/env');
 const { ApiError } = require('../utils/apiError');
 const logger = require('../utils/logger');
 const { normalizeMeetingCode } = require('../utils/meetingCode');
 const { meetingPath, meetingUrl } = require('./meeting.service');
 
-/** Phase 6 is a one-to-one call. Phase 7 lifts this when the mesh exists. */
-const ROOM_CAPACITY = 2;
+/**
+ * How many live seats a meeting holds — configuration, not a property of this file. Phase 6 hardcoded
+ * 2 because a 1:1 call is what the room could actually build; Phase 7's mesh reads the operator's
+ * number instead, and publishes it to clients through `webrtcConfig()` so a full room is refused with
+ * the same figure the client is showing.
+ */
+const ROOM_CAPACITY = config.room.capacity;
 
 /**
  * How long a participant counts as present without beating. Comfortably above the
@@ -135,7 +143,9 @@ async function loadRoom(tx, code) {
  *
  * Idempotent by design: the same user joining twice (a reload, a retry after a
  * dropped request, a second tab that failed over) keeps one row and one seat, so a
- * flaky network can never consume a 1:1 meeting's capacity with ghosts.
+ * flaky network can never consume a meeting's capacity with ghosts — which matters
+ * more the moment the room holds more than two, because ghost seats then push real
+ * people out of the room rather than out of a pair.
  */
 async function joinRoom(code, user, { displayName }) {
   const canonical = normalizeMeetingCode(code);
@@ -181,7 +191,7 @@ async function joinRoom(code, user, { displayName }) {
         }
 
         if (live.length >= ROOM_CAPACITY) {
-          throw ApiError.conflict('This meeting is full — it holds two people at a time for now', {
+          throw ApiError.conflict(`This meeting is full — it holds ${ROOM_CAPACITY} people at a time`, {
             code: 'MEETING_FULL',
             details: { capacity: ROOM_CAPACITY, waiting: live.length },
           });
@@ -272,7 +282,11 @@ async function leaveRoom(code, user) {
       const ids = live.map((row) => row.id);
       await tx.meetingParticipant.updateMany({
         where: { id: { in: ids } },
-        data: { leftAt: new Date(), disconnectedAbruptly: false },
+        // `socketId` goes with the seat, not with the connection: a departed participant whose tab
+        // never sent a goodbye (a killed browser, a closed laptop) would otherwise leave the row
+        // pointing at a websocket that no longer belongs to anybody. The gateway clears it on an
+        // orderly disconnect too; this is the clearing that does not depend on the client.
+        data: { leftAt: new Date(), disconnectedAbruptly: false, socketId: null },
       });
 
       const stillLive = await tx.meetingParticipant.count({
@@ -314,8 +328,11 @@ async function leaveRoom(code, user) {
 }
 
 /**
- * "Still here." Also the only thing that tells a 1:1 room a tab is alive, until
- * Phase 7's socket makes presence a property of the connection instead.
+ * "Still here." The heartbeat is what tells the *durable* roster that a seat is still
+ * occupied; since Phase 7 the socket says the sharper thing — whether that participant
+ * is reachable right now — so a tile can clear the moment a connection drops instead of
+ * after the window. Both are needed: a sleeping laptop keeps its seat and loses its
+ * socket, and a reconnecting one gets both back.
  */
 async function beat(code, user) {
   const canonical = normalizeMeetingCode(code);
@@ -340,11 +357,96 @@ async function beat(code, user) {
   return { beatAt: new Date().toISOString(), livenessWindowMs: LIVENESS_WINDOW_MS };
 }
 
+/**
+ * The seat as the realtime layer needs it: does this user hold a live seat in this meeting,
+ * right now?
+ *
+ * Read-only by design. Taking a seat is `POST /:code/join`'s job — it is the one path that
+ * counts capacity inside the meeting lock, and a socket that helped itself to a seat would
+ * be a second membership system with a second, weaker rule. So a connection that cannot find
+ * a seat here is refused signalling rather than given one, which is also what makes the
+ * realtime half unexploitable: no seat, no room, nobody else's offers.
+ *
+ * The same liveness window the roster is built with decides this, deliberately: a page whose
+ * heartbeat has lapsed is not in the meeting as far as the room is concerned, so its socket
+ * must not linger in the signalling room either. The two answers cannot disagree.
+ */
+async function seatFor(code, user) {
+  const canonical = normalizeMeetingCode(code);
+  if (!canonical) return null;
+
+  const meeting = await prisma.meeting.findUnique({ where: { code: canonical }, select: { id: true, status: true } });
+
+  if (!meeting) return null;
+
+  const row = await prisma.meetingParticipant.findFirst({
+    where: { meetingId: meeting.id, userId: user.id, leftAt: null, updatedAt: { gte: livenessCutoff() } },
+    select: { id: true, displayName: true, role: true },
+  });
+
+  if (!row) return null;
+
+  return {
+    participantId: row.id,
+    displayName: row.displayName,
+    role: row.role,
+    meetingId: meeting.id,
+    meetingStatus: meeting.status,
+    code: canonical,
+  };
+}
+
+/**
+ * Which of these ids still hold a live seat, for the realtime layer's sweep.
+ *
+ * Presence is only *reachability*; what makes a connection allowed to keep speaking is the seat,
+ * and a seat can go away underneath a socket in two ways the socket cannot see: REST released it
+ * (handled by `evictSeat`), or its heartbeat lapsed while the tab slept. Both need the same
+ * question answered in bulk — one query per room rather than one per participant, because a sweep
+ * that out-talks the traffic it protects is the wrong shape of check.
+ */
+async function liveSeatIds(code, participantIds) {
+  if (!Array.isArray(participantIds) || participantIds.length === 0) return new Set();
+  const canonical = normalizeMeetingCode(code);
+  if (!canonical) return new Set();
+
+  const rows = await prisma.meetingParticipant.findMany({
+    where: {
+      meeting: { code: canonical },
+      id: { in: participantIds },
+      leftAt: null,
+      updatedAt: { gte: livenessCutoff() },
+    },
+    select: { id: true },
+  });
+
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
+ * Records which signalling connection a seat is currently riding on, and clears it again.
+ *
+ * `socketId` has been in the schema since Phase 1 and unused until now, because until Phase 7
+ * there was no connection to name. It is a *diagnostic* write: routing a signal uses the
+ * gateway's own room index, never this column, so a missed clear (a process killed mid-call)
+ * is a stale string in a row rather than a broken call — and the next join overwrites it.
+ */
+async function markSocket(participantId, socketId) {
+  const updated = await prisma.meetingParticipant.updateMany({
+    where: { id: participantId, leftAt: null },
+    data: { socketId },
+  });
+  return updated.count;
+}
+
 module.exports = {
   joinRoom,
   leaveRoom,
   beat,
   webrtcConfig,
+  seatFor,
+  liveSeatIds,
+  markSocket,
   ROOM_CAPACITY,
   LIVENESS_WINDOW_MS,
   HEARTBEAT_INTERVAL_MS,

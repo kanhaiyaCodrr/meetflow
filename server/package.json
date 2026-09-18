@@ -28,7 +28,8 @@
     "test:meetings": "bash scripts/test-meetings.sh",
     "test:share": "bash scripts/test-share.sh",
     "test:lobby": "bash scripts/test-lobby.sh",
-    "test:room": "bash scripts/test-room.sh"
+    "test:room": "bash scripts/test-room.sh",
+    "test:realtime": "node scripts/test-realtime.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.1.0",
@@ -51,6 +52,7 @@
     "@zxing/library": "^0.23.0",
     "eslint": "^9.14.0",
     "nodemon": "^3.1.7",
+    "socket.io-client": "^4.8.1",
     "pngjs": "^7.0.0",
     "prisma": "^6.1.0"
   }

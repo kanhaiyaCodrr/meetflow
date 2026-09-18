@@ -274,11 +274,12 @@ documented as an ownership contract rather than a screen description — and the
   note in section 3). The lobby never asks the server for permission decisions; the
   browser is the authority on its own devices.
 
-## 7. The call (Phase 6), and the SFU exit
+## 7. The call (Phases 6–7), and the SFU exit
 
-Phase 6 shipped the 1:1 call. Topology is a **full mesh** — one
-`RTCPeerConnection` per other participant — which for two people is one connection
-and one upstream encoding, the smallest case of the shape that scales to a handful.
+Phase 6 shipped a call between two browsers; Phase 7 made it a room. Topology is a
+**full mesh** — one `RTCPeerConnection` per other participant, so *n* people is
+*n−1* connections each — and the descriptors that set those connections up travel
+through this API's Socket.IO gateway rather than between tabs of one browser.
 The pieces and who owns them:
 
 ```
@@ -288,8 +289,8 @@ The pieces and who owns them:
          ├── hooks/useLocalMedia         the only getUserMedia caller in the app
          ├── hooks/useRoomPeers          one handle per roommate, keyed by roster id
          │     └── services/webrtc/peerConnection   the only RTCPeerConnection caller
-         │           └── services/webrtc/transports/broadcastChannel
-         │                 delivery only: hello | welcome | signal | bye
+         │           └── services/webrtc/transports/socketIo
+         │                 delivery only: meeting:join | webrtc:signal | participant:state | meeting:leave
          └── hooks/useMediaSink          srcObject attach, for every tile alike
 ```
 
@@ -297,26 +298,38 @@ The rules that make the layering worth having:
 
 - **Membership is REST, signalling is not.** Who is in the meeting is the API's
   answer (`POST :code/join`, `:code/leave`, `:code/beat`, all `requireAuth`); what the
-  browsers exchange to move media never touches the API. `test:room` pins the payloads
-  and the lifecycle (`SCHEDULED → ACTIVE` on the first seat, `ENDED` when the last one
-  leaves, capacity 2 under a per-meeting `GET_LOCK`), and `check:scope` fails if any
-  client file builds an `/api/…offer|answer|candidate` route.
+  browsers exchange to move media passes the API without asking it. `test:room` pins
+  the payloads and the lifecycle (`SCHEDULED → ACTIVE` on the first seat, `ENDED` when
+  the last one leaves, capacity under a per-meeting `GET_LOCK`), `test:realtime` pins
+  the relay's own rules, and `check:scope` fails if any client file builds an
+  `/api/…offer|answer|candidate` route.
 - **The transport is an interface, not a detail.** `createSignallingTransport` returns
-  `{ kind, announce, send, leave, close }` over a `BroadcastChannel`, which is scoped
-  to one browser — so two tabs of one machine are a real call today, and Phase 7's
-  Socket.IO room implements the same five members. Nothing above the transport knows
-  which one it holds, so the swap adds a file rather than rewriting the room. When a
-  browser cannot reach anybody, the room says so instead of showing a stalled dialler.
+  `{ kind, announce, send, leave, close }`; in Phase 6 those five members sat on a
+  `BroadcastChannel`, in Phase 7 they sit on a Socket.IO connection to this API, and a
+  future SFU would be a third file beside them. Nothing above the transport changed
+  shape, which is the whole reason the swap was a swap. It reports two things the
+  channel could not — `kind`, and whether this browser has been *admitted* — and the
+  room refuses to build a peer connection before that answer arrives, because an offer
+  with nowhere to go wedges a call on one side and a spinner on the other.
 - **The roster is the allowlist, and it is re-read rather than trusted.** A
   same-origin page can post any id it likes, so an inbound id is checked against the
   roster the API returned. A participant who joins second is by definition missing from
   the first one's roster, so an unknown arrival triggers a fresh `join` (idempotent for
   the account, and the current roster for everybody); an id the server does not list is
   dropped along with anything it queued. A `bye` is treated as a claim, not an order,
-  for the same reason.
+  for the same reason. A re-read requested while one is in flight is remembered and
+  answered by one further read rather than dropped — in a mesh of four the events
+  arrive in bursts, and the one that says "somebody left" is the last worth losing.
 - **Roles are derived, not negotiated.** `polite = String(selfId) < String(peerId)` —
   both ends can compute it from ids the server handed out, so glare is broken without
-  a message about who is who. Candidates received before the remote description exist
+  a message about who is who. The same comparison also decides **who speaks first**:
+  the polite half stays silent until it has been offered to, because a pair that both
+  negotiate resolves the glare with a rollback, and a rollback resets an ICE agent
+  that has only just started gathering — the two ends then hold complete descriptions
+  and zero candidates, a call that looks negotiated and carries nothing. Measured before
+  the deferral existed — `npm run test:browser-flow` on a mesh of four reliably left one
+  pair like that, with `connectionState: new` on both ends and `iceCandidates: 0` — not
+  deduced from the spec. Candidates received before the remote description exist
   are queued and flushed after it; ICE restart is capped (`ICE_RESTART_LIMIT`) so a
   hopeless network is reported rather than retried forever.
 - **Mute is `track.enabled = false`; leaving is `track.stop()`.** One keeps the device
@@ -342,13 +355,20 @@ Design that keeps the upgrade cheap:
 - Perfect negotiation (`confirm-candidate`-free, `iceCandidate` batching, polite
   responder per `peerId` comparison) prevents the glare that shows up when two
   peers join at the same instant.
-- Signalling messages stay `{ to, from, type, payload }` — the shape both the
-  `BroadcastChannel` transport and the Socket.IO relay carry; the server parses
-  nothing about SDP, and the client's WebRTC layer serialises `RTCSessionDescription`
-  and `RTCIceCandidate` to their `toJSON()` forms before anything is put on a channel
-  (a live interface object is not structured-cloneable, so the alternative is a silent
-  `DataCloneError` and a call that never starts — `test:browser-flow` would notice,
-  because no frames arrive).
+- Signalling messages are `{ to, type, sdp | candidate }`, and `from` is stamped by
+  the gateway from the authenticated connection — a client cannot claim to be somebody
+  else, and a token never travels inside an event payload where it could be logged.
+  The relay checks the **envelope** and nothing inside it: the addressee must hold a
+  live seat, `sdp.type` must be one of `offer|answer|pranswer|rollback`, an SDP is
+  capped at 32 KiB and a candidate at 512 bytes, and each socket gets 400 messages per
+  10 seconds. It parses no attribute of either, so a codec, a profile or a new ICE
+  keyword needs no server change — which is also what keeps Phase 10's screen share
+  and Phase 13's TURN out of this file's future.
+- The client's WebRTC layer serialises `RTCSessionDescription` and `RTCIceCandidate` to
+  their `toJSON()` forms before anything leaves: a live interface object is neither
+  structured-cloneable nor `JSON.stringify`-able (the second yields `{}`), so the
+  alternative is a call that never starts — `test:browser-flow` would notice, because
+  no frames arrive.
 - SFU (mediasoup/LiveKit) swap = implement another transport: downlink becomes
   one `recvonly` connection per participant and uplink one `sendonly`, while
   `peerConnection.js` and the room UI stay as they are. Mesh is therefore a
@@ -357,38 +377,66 @@ Design that keeps the upgrade cheap:
   (plus `username`/`credential`), and Phase 12 exposes a short-TTL
   `GET /api/meetings/:code/ice-servers` for time-limited TURN credentials.
 
-## 8. Realtime event contract (Socket.IO, Phase 7)
+## 8. Realtime event contract (Socket.IO, shipped in Phase 7)
 
-This is the contract for the phase that has not happened yet, and it is deliberately
-small: Phase 6 already put `hello`, `welcome`, `signal` and `bye` on a transport, and
-Phase 7's job is to relay those over a socket instead of a channel, plus presence for
-more than two people. Membership is *already* REST (`:code/join`, `:code/leave`,
-`:code/beat`) and does not move: the socket authenticates with the same session and
-never becomes the place a seat is created, which is what keeps a reconnect from
-inventing a participant. `participant:state`, `chat:*` and `meeting:ended`-style
-broadcasts belong to Phases 8–9.
+One HTTP server and one port: `src/sockets/index.js` attaches Socket.IO to the same
+instance Express listens on, under `path: '/socket.io'`, so the CORS allowlist, the
+`/socket.io` proxy in development and any reverse proxy in front of the API are shared
+by both halves of the app. There is **one namespace** (the root) and one room per
+meeting, named from the canonical code — not `/meetings/:meetingId`, which would have
+put a meeting id in a URL segment the client has to be told about.
 
-Namespace `/meetings/:meetingId`, one room per meeting, `socket.data` filled by a
-handshake middleware that verifies the JWT (or a one-time guest token issued by
-`POST /api/meetings/:code/join`).
+The socket is not where a seat is created. Membership stays REST (`:code/join`,
+`:code/leave`, `:code/beat`), and the gateway's only power is to say whether a
+connection may carry signalling *for* a seat it can see in MySQL. Two independent
+authorisations follow from that, and both are asserted by `npm run test:realtime`:
+
+1. the **handshake** — `io.use(requireAuthenticatedSocket)` verifies the bearer access
+   token (never a refresh token, never a query string) and resolves it to a user; a
+   refusal carries a code (`TOKEN_MISSING | TOKEN_INVALID | USER_NOT_FOUND`) so a client
+   can tell "sign in again" from "the server is down";
+2. the **room** — every event is re-checked against a *live* seat for that user in that
+   meeting, so a signed-in stranger, a stale seat and a code typed with different
+   punctuation (`abcx7kp92`, `ABC X7K P92`) all resolve the same way an API call would.
 
 | Direction | Event | Payload |
 | --------- | ----- | ------- |
-| c → s | `meeting:join` | `{ displayName }` → ack `{ participants, you }` |
-| c → s | `meeting:leave` | — (also fired on `disconnect` server-side) |
-| c → s | `webrtc:signal` | `{ to, from, type, payload }` |
-| c → s | `chat:send` | `{ body }` → ack `{ message }` |
-| c → s | `participant:state` | `{ camera, microphone, screen }` |
-| s → c | `participant:joined` / `:left` / `:state` | participant delta |
-| s → c | `meeting:participants` | full roster (used after reconnect) |
-| s → c | `chat:message` | stored message row |
-| s → c | `meeting:ended` | `{ reason }` → client navigates away |
-| s → c | `socket:error` | `{ code, message, retriable }` |
+| c → s | `meeting:join` | `{ code }` → ack `{ ok, participantId, capacity, participants }` |
+| c → s | `webrtc:signal` | `{ to, type: 'sdp' \| 'candidate' \| 'bye', sdp?, candidate? }` |
+| c → s | `participant:state` | `{ audio, video }` → ack `{ ok }` |
+| c → s | `meeting:leave` | — (ack `{ ok }`) |
+| s → c | `meeting:participants` | `{ participantId, capacity, participants, participantStates }` to the newcomer |
+| s → c | `participant:joined` / `:left` | `{ participantId }` (and `reason` when a seat was released) |
+| s → c | `webrtc:signal` | `{ from, to, type, sdp? \| candidate? }` |
+| s → c | `participant:state` | `{ participantId, audio, video }` |
+| s → c | `socket:error` | `{ code, message, retriable }` — `NOT_SEATED \| BAD_CODE \| BAD_SIGNAL \| BAD_STATE \| UNKNOWN_PEER \| SLOW_DOWN` |
 
-Server rules: never trust a claimed `userId` (it comes from `socket.data`), emit
-roster deltas rather than whole lists, persist the participant row before
-broadcasting a join so a client reload cannot show a ghost, and mark
-`leftAt`/`disconnectedAbruptly` on `disconnect` so history stays truthful.
+Rules the shape of the room depends on:
+
+- **Presence is not membership.** One seat rides one connection; a dropped socket is a
+  presence event (`participant:left`, and the tile says *their browser is not
+  connected*) while the seat, and the roster, are untouched — that is the whole reason a
+  laptop closing its lid does not evict a participant. The seat itself ends only on
+  `POST :code/leave` or when its heartbeat lapses (`LIVENESS_WINDOW_MS`, unchanged from
+  Phase 6). A periodic sweep re-checks every occupied room against live seats, so an
+  index that and the database disagree about cannot keep a ghost.
+- **A REST leave also evicts realtime membership** (`io.meetflow.evictUser`), best-effort:
+  a signalling layer that throws must not turn a successful leave into a 500 for the
+  person who has already gone.
+- **`meeting:participants` carries what the room already knows about devices**
+  (`participantStates`), so a late joiner or a reload inherits microphone and camera
+  indicators instead of showing nothing until somebody next mutes.
+- **Nothing is persisted about the call's media.** SDP, ICE candidates and presence
+  never touch MySQL; `meeting_participants.socketId` (reserved in the schema since
+  Phase 1) is written here and nowhere else, as a diagnostic — routing uses the
+  gateway's own index, so a stale value is a stale string, not a broken call.
+- **Deliberately absent**, so that the phase is a transport and not a second product:
+  no `peer:offer`/`answer`/`ice-candidate` trio (one `webrtc:signal` carries all three,
+  which is what `peerConnection.js` already spoke), no `webrtc:restart-ice` (a client
+  restarts ICE by offering again), no `meeting:ended` event (the room learns an ending
+  from the roster, which is a REST answer), and no per-meeting namespace. `chat:*`
+  waits for Phase 9; a gateway that also stored messages would be two authorities in one
+  file.
 
 ## 9. MySQL design
 

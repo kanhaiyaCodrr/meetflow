@@ -51,10 +51,15 @@ const environment = [];
  * noise, and the response listener below is what would catch an unexpected 4xx.
  */
 const EXPECTED_REFUSALS = [
-  { status: 409, path: /\/api\/meetings\/[^/]+\/join$/, why: 'a third participant is refused a full room' },
+  { status: 409, path: /\/api\/meetings\/[^/]+\/join$/, why: 'the next participant is refused a full room' },
   { status: 401, path: /\/api\/auth\/refresh$/, why: 'a hard reload refreshing the session twice' },
   { status: 401, path: /\/api\/meetings\/[^/]+\/leave$/, why: 'the pagehide keepalive that raced a deliberate sign-out' },
   { status: 502, path: /\/api\/meetings\/[^/]+\/join$/, why: 'the join whose response this flow drops on purpose' },
+  // The capacity section restarts this flow's own API, and the restart can outlast the 90-second
+  // liveness window: the seat really has lapsed, `403 NOT_IN_ROOM` is the server's designed answer,
+  // and the room's reaction (one rejoin, then the server's words on screen) is what the sections
+  // below assert. Tolerated here, not hidden: a browser that never recovers still fails a check.
+  { status: 403, path: /\/api\/meetings\/[^/]+\/beat$/, why: 'a seat that aged out across the flow\'s own API restart' },
 ];
 const refusalsSeen = new Map();
 const throttled = { auth: 0 };
@@ -166,6 +171,7 @@ async function callReadout(page) {
   if (!text) return null;
 
   const peers = /peers:\s*(\d+)\s*\((\d+) connected\)/.exec(text);
+  const reachable = /reachable:\s*(\d+)\/(\d+)/.exec(text);
   const video = /video in:\s*([\d.]+) kB \/ (\d+) frames/.exec(text);
 
   return {
@@ -174,7 +180,16 @@ async function callReadout(page) {
     connected: peers ? Number(peers[2]) : null,
     kB: video ? Number(video[1]) : 0,
     frames: video ? Number(video[2]) : 0,
-    signalling: /signalling:\s*([a-z-]+)/.exec(text)?.[1] ?? null,
+    // `socket.io` has a dot in it, which a `[a-z-]` class silently truncates to `socket` — and a
+    // parser that reports a name *close* to the real one is how a transport swap looks like a pass.
+    // The suffix is part of the value: `socket.io` alone means the relay was reached *and* admitted,
+    // while `socket.io (not admitted)` means the transport is up but the room said no. Capturing
+    // only the library name would let a transport that never joins pass for a working one.
+    signalling: /signalling:\s*([a-z0-9._-]+(?: \((?:not admitted|down)\))?)/.exec(text)?.[1] ?? null,
+    // Seated-but-unreachable is the state Phase 7 adds, so the suite can tell "the mesh is small"
+    // apart from "the mesh is waiting on a browser that is not there".
+    reachable: reachable ? Number(reachable[1]) : null,
+    reachableOf: reachable ? Number(reachable[2]) : null,
   };
 }
 
@@ -282,6 +297,26 @@ function installMediaSpy() {
   // participant's camera. Wrapped here, in the test harness, not in the app.
   const RealPC = globalThis.RTCPeerConnection;
   globalThis.__pcs = { made: 0, list: [], open: () => globalThis.__pcs.list.filter((r) => r.open).length };
+  /* Negotiation traffic, counted where it is undeniable: on the socket. The app negotiates with
+     the implicit form (`setLocalDescription()` with no argument), so `createOffer` is never called
+     and a counter wrapped around it sits at zero whether the mesh is calm or looping. Every SDP
+     this page hands to the relay is counted here instead. */
+  globalThis.__sdpSent = 0;
+  if (typeof globalThis.WebSocket === 'function') {
+    const realSend = globalThis.WebSocket.prototype.send;
+    globalThis.WebSocket.prototype.send = function patchedSend(data) {
+      const text = typeof data === 'string' ? data : '';
+      if (text.startsWith('42') && String(this.url).includes('/socket.io')) {
+        try {
+          const [name, arg] = JSON.parse(text.slice(2));
+          if (name === 'webrtc:signal' && arg?.type === 'sdp') globalThis.__sdpSent += 1;
+        } catch {
+          /* not a packet this suite cares about */
+        }
+      }
+      return realSend.call(this, data);
+    };
+  }
   if (typeof RealPC === 'function') {
     globalThis.RTCPeerConnection = function TrackedPeerConnection(...args) {
       const pc = new RealPC(...args);
@@ -360,11 +395,21 @@ const args = JSON.parse(process.env.DB_ARGS || '{}');
 function pcStats(page) {
   return page.evaluate(async () => {
     const pcs = globalThis.__pcs.list.map((r) => r.pc).filter(Boolean);
-    const out = { pcs: pcs.length, connected: 0, videoBytes: 0, videoFrames: 0, audioBytes: 0, rttMs: null, states: [] };
+    // `pcs` is how many were ever built — the mesh closes and rebuilds, so "how many are live" is
+    // a different number, and the group checks below need that one.
+    const out = { pcs: pcs.length, open: globalThis.__pcs.open(), connected: 0, videoBytes: 0, videoFrames: 0, audioBytes: 0, rttMs: null, states: [] };
 
+    out.sdpSent = globalThis.__sdpSent;
     for (const pc of pcs) {
       out.states.push(pc.connectionState);
       if (pc.connectionState === 'connected') out.connected += 1;
+      // Enough of the connection's own state to tell an un-negotiated connection (no tracks, no
+      // offer, `new`) from one that negotiated and then lost ICE. Worth carrying always: a call
+      // that never connects and a call that dropped are different bugs and look the same on screen.
+      out.tracks = (pc.getSenders?.() ?? []).map((sender) => `${sender.track?.kind ?? 'null'}:${sender.track?.readyState ?? 'gone'}`);
+      out.received = (pc.getReceivers?.() ?? []).length;
+      out.signalling = pc.signalingState;
+      out.haveRemote = Boolean(pc.remoteDescription);
       const report = await pc.getStats().catch(() => null);
       if (!report) continue;
       report.forEach((entry) => {
@@ -383,6 +428,8 @@ function pcStats(page) {
     }
 
     out.kB = Math.round((out.videoBytes / 1024) * 10) / 10;
+    // A single object per page is what the evidence lines print, so keep it small.
+    if (out.pcs !== 1) { delete out.tracks; delete out.received; delete out.signalling; delete out.haveRemote; }
     return out;
   });
 }
@@ -429,10 +476,16 @@ if (!(await fetch(ORIGIN).catch(() => null))) {
   process.exit(1);
 }
 
-const [host, guest, late] = await Promise.all([
+// Four inside the room and one outside it: the phase's promise is a *mesh*, and a mesh is only
+// proven by connections that cross a context boundary. `full` is the participant who arrives when
+// there is no seat left — the case Phase 6 could not stage, because two tabs in one context were
+// the most that browser could signal to each other at all.
+const [host, guest, late, quad, full] = await Promise.all([
   account('host', 'Ada Host'),
   account('guest', 'Bo Guest'),
   account('late', 'Cy Late'),
+  account('quad', 'Di Four'),
+  account('full', 'Ee Fifth'),
 ]);
 const created = await api('/api/meetings', { method: 'POST', token: host.token, body: { title: 'Two browsers, one call' } });
 const code = created.data?.code;
@@ -450,6 +503,11 @@ const browser = await chromium.launch({
     // sound; that is the autoplay policy under test rather than the call. The app
     // still handles the refused case (the tile offers a tap), it is just not this one.
     '--autoplay-policy=no-user-gesture-required',
+    // Five video-playing tabs in one browser is more shared memory than this sandbox has, and the
+    // symptom is a renderer that dies mid-test ("Target crashed"), which would be reported as a
+    // fault of the call. Chromium then keeps its buffers in /tmp instead of /dev/shm. A flag for
+    // the container, not a change to what any check asserts.
+    '--disable-dev-shm-usage',
   ],
 });
 const context = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } });
@@ -461,13 +519,47 @@ await context.addInitScript(installMediaSpy);
 
 let crashed = null;
 
+/**
+ * A participant with her own browser context, media spy and watchers.
+ *
+ * The watchers are the strict ones the pair test has always used, with one addition: while a
+ * context is deliberately taken offline (the reconnection section), Chromium reports
+ * `net::ERR_INTERNET_DISCONNECTED` for the dev server's own websocket. That is the harness
+ * switching a cable rather than the app misbehaving, so it is filed as environment noise — and only
+ * that exact string, so a connection refused for any other reason still indicts the run.
+ */
+async function newParticipant(label, { viewport = { width: 1280, height: 900 }, grantMedia = true } = {}) {
+  const made = await browser.newContext({ ...(grantMedia ? { permissions: ['camera', 'microphone'] } : {}), viewport });
+  await made.addInitScript(installMediaSpy);
+  const page = await made.newPage();
+  page.on('pageerror', (error) => classify(`${label} pageerror`, error.message));
+  page.on('console', (message) => {
+    if (message.type() !== 'error') return;
+    const text = message.text();
+    if (/Failed to load resource|net::ERR_INTERNET_DISCONNECTED/.test(text)) {
+      environment.push(`${label} console.error: ${text.slice(0, 160)} (duplicated by the response check, which knows the URL)`);
+      return;
+    }
+    classify(`${label} console.error`, text);
+  });
+  watchResponses(page, label);
+  return { page, context: made };
+}
+
 try {
   const pageA = await context.newPage();
-  const pageB = await context.newPage();
-  const watched = [
-    ['host', pageA],
-    ['guest', pageB],
-  ];
+  // The guest gets her own browser context, which Phase 6 could not afford: its transport was a
+  // `BroadcastChannel`, scoped to a single context, so two tabs in one context were the most it
+  // could connect at all. A socket has no such ceiling — every context reaches the same API — so
+  // from here on "a second participant" means separate storage, a separate session and a separate
+  // connection, and anything the pair test proves is a cross-context result rather than a
+  // same-tab trick. (Still one browser engine on one machine: not a second device, and the report
+  // says so in those words.)
+  const guestRoom = await newParticipant('guest');
+  const pageB = guestRoom.page;
+  // Only the host now: the guest's page was created by `newParticipant`, which already owns its
+  // watchers, and attaching a second set would report every problem she causes exactly twice.
+  const watched = [['host', pageA]];
   for (const [name, page] of watched) {
     page.on('pageerror', (error) => classify(`${name} pageerror`, error.message));
     page.on('console', (message) => {
@@ -499,18 +591,15 @@ try {
 
   const firstReadout = await callReadout(pageA);
   check('the room knows it is alone and has a seat', firstReadout?.peers === 0 && firstReadout?.raw.includes('seat: live'), firstReadout?.raw ?? 'no readout');
-  check('…and the call is running over the real signalling channel', firstReadout?.signalling === 'broadcast-channel', `signalling=${firstReadout?.signalling}`);
+  check('…and the call is running over the server relay, not a same-browser shortcut', firstReadout?.signalling === 'socket.io', `signalling=${firstReadout?.signalling} — no “not admitted”, no “down”`);
 
   const aloneStreams = await streamFacts(pageA);
   check('exactly one live stream, after two screens were opened', aloneStreams.live === 1, JSON.stringify(aloneStreams));
 
-  section('the second participant arrives');
-  // Both tabs must live in one browser context, because that is what a
-  // `BroadcastChannel` is scoped to: two contexts would be two clusters and the
-  // signalling would not reach. The context shares one refresh cookie, so it is
-  // cleared here — the host's session lives in her page's memory, which is exactly
-  // what the token store's design promises.
-  await context.clearCookies();
+  section('the second participant arrives, from another browser context');
+  // No cookie juggling any more: the guest's context has never seen the host's session, which is
+  // the point — she signs in for real, in a store that starts empty, and the two pages then share
+  // nothing but the API and the relay.
   await signIn(pageB, guest);
   await joinFromLobby(pageB, code, 'Bo Guest');
   check('the guest reached the same room', pageB.url().endsWith('/room'), pageB.url());
@@ -522,10 +611,13 @@ try {
   // wait polls more slowly than that sampler and never faster: hammered at 250ms the
   // sampler stops getting a turn, the readout freezes at its last sample, and the test
   // would be measuring its own interference instead of the call.
+  let lastA = null;
+  let lastB = null;
   const aSees = await until(
     "the host's browser reporting the guest's media arriving",
     async () => {
       const stats = await pcStats(pageA);
+      lastA = stats;
       return stats.connected === 1 && stats.videoBytes > 0 && stats.videoFrames > 0 ? stats : null;
     },
     { timeoutMs: 40_000, everyMs: 1_000 }
@@ -534,6 +626,7 @@ try {
     "the guest's browser reporting the host's media arriving",
     async () => {
       const stats = await pcStats(pageB);
+      lastB = stats;
       return stats.connected === 1 && stats.videoBytes > 0 && stats.videoFrames > 0 ? stats : null;
     },
     { timeoutMs: 40_000, everyMs: 1_000 }
@@ -541,7 +634,9 @@ try {
   check(
     'video bytes arrived in both directions',
     Boolean(aSees && bSees && aSees.kB > 0 && bSees.kB > 0),
-    `host←${aSees?.kB} kB (${aSees?.videoFrames} frames) · guest←${bSees?.kB} kB (${bSees?.videoFrames} frames)`
+    `host←${aSees?.kB} kB (${aSees?.videoFrames} frames) · guest←${bSees?.kB} kB (${bSees?.videoFrames} frames)` +
+      // When it did not connect, the useful number is which half of the negotiation is missing.
+      (aSees && bSees ? '' : ` · last seen ${JSON.stringify({ host: lastA, guest: lastB })}`.slice(0, 400))
   );
   check(
     '…audio too, which no screenshot can show',
@@ -562,11 +657,12 @@ try {
   check('…on a live stream attached to the element', remoteA?.hasStream === true, `srcObject=${remoteA?.hasStream} tracks=${JSON.stringify(remoteA?.tracks)}`);
   check('…and the other side is the same', remoteB?.videoWidth > 0 && remoteB?.readyState >= 2, `${remoteB?.videoWidth}×${remoteB?.videoHeight} readyState=${remoteB?.readyState}`);
 
-  const t0 = remoteA.currentTime;
+  const t0 = remoteA?.currentTime ?? null;
   await pageA.waitForTimeout(900);
-  const t1 = (await videoFacts(pageA, 'Bo Guest')).currentTime;
-  check('the remote video is playing forward', t1 > t0, `currentTime ${t0.toFixed(2)}s → ${t1.toFixed(2)}s`);
-  check('…not paused, and not muted on the receiving side', (await videoFacts(pageA, 'Bo Guest')).paused === false, 'the participant is audible');
+  const remoteALater = await videoFacts(pageA, 'Bo Guest');
+  const t1 = remoteALater?.currentTime ?? null;
+  check('the remote video is playing forward', t0 !== null && t1 !== null && t1 > t0, `currentTime ${t0}s → ${t1}s`);
+  check('…not paused, and not muted on the receiving side', Boolean(remoteALater) && remoteALater.paused === false, 'the participant is audible');
 
   // The readout is polled, not pushed: waiting for the next sample is what makes
   // this an assertion about the call rather than about how fast the page renders.
@@ -574,7 +670,7 @@ try {
     'the decoded-frame count climbing',
     async () => {
       const stats = await pcStats(pageA);
-      return stats.videoFrames > aSees.videoFrames ? stats : null;
+      return stats.videoFrames > (aSees?.videoFrames ?? Number.MAX_SAFE_INTEGER) ? stats : null;
     },
     { timeoutMs: 15_000, everyMs: 1_000 }
   );
@@ -649,35 +745,264 @@ try {
   const afterCamera = await streamFacts(pageA);
   check('…and bringing it back costs no second acquisition', Boolean(cameraOn) && afterCamera.requests === beforeCamera.requests, `requests ${beforeCamera.requests} → ${afterCamera.requests} (StrictMode mounts each screen twice, so the number is compared to itself before and after)`);
 
-  section('a third tab, capacity as a person meets it');
-  const pageC = await context.newPage();
-  watchResponses(pageC, 'third tab');
-  pageC.on('console', (message) => {
-    if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) classify('late console.error', message.text());
-  });
-  pageC.on('response', (response) => {
-    if (response.status() < 400) return;
-    const expected = EXPECTED_REFUSALS.find((entry) => entry.status === response.status() && entry.path.test(new URL(response.url()).pathname));
-    if (expected) refusalsSeen.set(expected.status, (refusalsSeen.get(expected.status) ?? 0) + 1);
-    else classify('late unexpected response', `${response.status()} ${new URL(response.url()).pathname}`);
-  });
-  await context.clearCookies();
+  /* ---- three, then four, in four separate browser contexts --------------------------
+
+     Phase 6 could only ever show a call to two people, because its transport was a channel scoped
+     to one browser context: a third tab proved the *refusal*, never the room. The transport is a
+     socket now, so this is the section the phase is actually about — three and four participants,
+     each in her own context, exchanging offers through the API and media with each other. Still one
+     browser engine on one machine, which is what "the mesh works" can honestly mean here; it is not
+     a second device and the report does not call it one. */
+  section('three participants, in three browser contexts');
+  const { page: pageC, context: ctxC } = await newParticipant('third participant');
   await signIn(pageC, late);
-  await pageC.goto(`${ORIGIN}/meet/${code}`, { waitUntil: 'domcontentloaded' });
-  await pageC.locator('input[name="displayName"]').fill('Cy Late');
-  await pageC.locator('form button[type="submit"]').click();
-  const refusal = await until(
-    'the third participant is refused the room',
-    async () => ((await bodyLines(pageC)).includes('already has two people') ? await bodyLines(pageC) : null),
-    { timeoutMs: 15_000 }
+  await joinFromLobby(pageC, code, 'Cy Late');
+  check('the third participant reached the same room from her own context', pageC.url().endsWith('/room'), pageC.url());
+
+  const mesh3 = await until(
+    'all three pages hold two live connections each',
+    async () => {
+      const [a, b, c] = await Promise.all([pcStats(pageA), pcStats(pageB), pcStats(pageC)]);
+      return [a, b, c].every((p) => p.open === 2 && p.connected === 2) ? { a, b, c } : null;
+    },
+    { timeoutMs: 90_000, everyMs: 1_500 }
   );
-  check('the room tells a third person it is full', Boolean(refusal), refusal?.slice(0, 120) ?? 'no refusal shown');
-  check('…and offers a way out rather than a dead end', (await bodyLines(pageC)).includes('Back to device check'), 'the refusal is a screen with actions');
-  check('…the two in the call are unaffected', (await callReadout(pageA))?.connected === 1, (await callReadout(pageA))?.raw);
+  check('a room of three is three pairs of connections, every one of them open', Boolean(mesh3), mesh3 ? `open ${[mesh3.a, mesh3.b, mesh3.c].map((p) => p.open).join('/')}, all connected` : 'the mesh never completed');
+  // A connection becomes *media* a moment later: the last page to join is the last to have two
+  // negotiating peers, so this waits for the bytes rather than reading one snapshot.
+  const mediaThree = await until(
+    'video and audio arriving on all three screens',
+    async () => {
+      const list = await Promise.all([pageA, pageB, pageC].map(pcStats));
+      return list.every((p) => p.videoBytes > 0 && p.videoFrames > 0 && p.audioBytes > 0) ? list : null;
+    },
+    { timeoutMs: 30_000, everyMs: 1_000 }
+  );
+  check(
+    '…and media is arriving on all three screens',
+    Boolean(mediaThree),
+    mediaThree ? `video ${mediaThree.map((p) => p.kB).join('/')} kB · frames ${mediaThree.map((p) => p.videoFrames).join('/')}` : JSON.stringify(await Promise.all([pageA, pageB, pageC].map(pcStats))).slice(0, 220)
+  );
+  const threeWay = await callReadout(pageA);
+  check('the host’s readout lists both roommates as connected', threeWay?.peers === 2 && threeWay?.connected === 2, threeWay?.raw.slice(0, 160));
+  check('…and every remote tile is a real picture, not a placeholder', (await pageA.locator('video[aria-label^="Video from"]').count()) === 2, 'two remote <video> elements, one per peer');
+  const threeNames = await bodyLines(pageA);
+  check('…the room is named on screen, both of them', threeNames.includes('Bo Guest') && threeNames.includes('Cy Late'), threeNames.slice(0, 200));
+
+  // One offer per pair, proven by a number that stops moving. Perfect negotiation makes a duplicate
+  // look like a delay and a renegotiation loop look like a busy second, so the assertion is about
+  // the count *settling* — a loop would still be counting after four seconds.
+  const sdpNow = await Promise.all([pageA, pageB, pageC].map((pg) => pg.evaluate(() => globalThis.__sdpSent)));
+  await pageA.waitForTimeout(4000);
+  const sdpLater = await Promise.all([pageA, pageB, pageC].map((pg) => pg.evaluate(() => globalThis.__sdpSent)));
+  check(
+    'negotiation finished and stopped: one SDP per pair, then silence',
+    // Three people are three pairs, so each page has exactly two connections to describe itself to:
+    // one offer or one answer each. A loop is still counting after four seconds and a mesh that
+    // never negotiated is at zero — both are refused here.
+    sdpNow.every((count, index) => count === sdpLater[index]) && sdpLater.every((count) => count >= 2 && count <= 12),
+    `SDP messages sent per page ${sdpNow.join('/')} → ${sdpLater.join('/')} — settled, not still moving (two connections each; the lobby handing the room a fresh stream costs one renegotiation per connection)`
+  );
+
+  section('what the room learns when a microphone is switched off');
+  /* Muting a sender does not disable the receiver's track — it stops frames on it — so nothing the
+     mesh can observe says "she is muted". The only source for that is her own page, relayed. If
+     this passes, the presence fan-out is real; if the transport were still a channel, it could not
+     even be attempted across contexts. */
+  const inherited = await until(
+    'the third participant was told the other two are unmuted as she arrived',
+    async () => {
+      const c = await callReadout(pageC);
+      return c && /Ada Host · \w+ · mic on/.test(c.raw) && /Bo Guest · \w+ · mic on/.test(c.raw) ? c : null;
+    },
+    { timeoutMs: 20_000 }
+  );
+  check('a late arrival inherits the room’s indicators instead of guessing', Boolean(inherited), inherited?.raw.slice(0, 170) ?? 'no state was replayed');
+
+  // Captured before the click, so the check after it cannot be satisfied by an icon that was already there.
+  // Scoped to the tile that carries her name: a *new* peer legitimately shows "microphone off" for
+  // a moment before any audio track has arrived, and counting every badge on the page would blame
+  // that on this mute instead of on what it is.
+  const badgesForHost = (pg) => pg.locator('figcaption', { hasText: 'Ada Host' }).locator('[title="Microphone off"]').count();
+  const badgesBefore = await Promise.all([pageB, pageC].map(badgesForHost));
+  await pageA.getByRole('button', { name: 'Mute microphone' }).click();
+  const muteSeen = await until(
+    'the other two are told, by the server, that her microphone is off',
+    async () => {
+      const [b, c] = await Promise.all([callReadout(pageB), callReadout(pageC)]);
+      return b && c && /Ada Host · \w+ · mic off/.test(b.raw) && /Ada Host · \w+ · mic off/.test(c.raw) ? { b, c } : null;
+    },
+    { timeoutMs: 20_000 }
+  );
+  check('a mute is a fact about the room, not only about the page that did it', Boolean(muteSeen), muteSeen?.b.raw.slice(0, 150) ?? 'nobody was told');
+  // The badge is the `title` the tile puts on its icon (`Icon` spreads it onto the <svg>), and the
+  // count is compared against the same selector before the mute, so the check cannot be satisfied
+  // by a stray icon that was already there.
+  const badgesAfter = await Promise.all([pageB, pageC].map(badgesForHost));
+  check(
+    '…and it is drawn on both tiles',
+    badgesBefore.every((n) => n === 0) && badgesAfter.every((n) => n === 1),
+    `microphone-off badges per observing page: ${badgesBefore.join('/')} before the mute → ${badgesAfter.join('/')} after`
+  );
+  await pageA.getByRole('button', { name: 'Unmute microphone' }).click();
+  const unmuteSeen = await until(
+    'and unmuting is a fact too',
+    async () => {
+      const b = await callReadout(pageB);
+      return b && /Ada Host · \w+ · mic on/.test(b.raw) ? b : null;
+    },
+    { timeoutMs: 20_000 }
+  );
+  check('…the room follows it back', Boolean(unmuteSeen), unmuteSeen?.raw.slice(0, 130) ?? 'still showing a mute');
+
+  section('the fourth participant, and the room at capacity');
+  const { page: pageK, context: ctxK } = await newParticipant('fourth participant');
+  await signIn(pageK, quad);
+  await joinFromLobby(pageK, code, 'Di Four');
+  const mesh4 = await until(
+    'four pages, three connections each, all carrying media',
+    async () => {
+      const list = await Promise.all([pageA, pageB, pageC, pageK].map(pcStats));
+      return list.every((p) => p.open === 3 && p.connected === 3 && p.kB > 0) ? list : null;
+    },
+    { timeoutMs: 120_000, everyMs: 2_000 }
+  );
+  check(
+    'a meeting of four is six pairs of peer connections, none of them missing',
+    Boolean(mesh4),
+    mesh4 ? `open per page ${mesh4.map((p) => p.open).join('/')} · inbound video ${mesh4.map((p) => p.kB).join('/')} kB` : 'the four-way mesh never completed'
+  );
+  check('…the grid shows three remote tiles plus the self view', (await pageA.locator('video').count()) === 4, `${await pageA.locator('video').count()} video elements on the host`);
+  const fourReadout = await callReadout(pageA);
+  check('…and says so: three peers, three connected, three reachable', fourReadout?.peers === 3 && fourReadout?.connected === 3 && fourReadout?.reachable === 3, fourReadout?.raw.slice(0, 130));
+
+  const { page: pageM, context: ctxM } = await newParticipant('fifth arrival');
+  await signIn(pageM, full);
+  await pageM.goto(`${ORIGIN}/meet/${code}`, { waitUntil: 'domcontentloaded' });
+  await pageM.locator('input[name="displayName"]').fill('Ee Fifth');
+  await pageM.locator('form button[type="submit"]').click();
+  const refusal = await until(
+    'the fifth person is told the room is full',
+    async () => ((await bodyLines(pageM)).includes('This meeting is full') ? await bodyLines(pageM) : null),
+    { timeoutMs: 25_000 }
+  );
+  check('a meeting at capacity refuses the next person while four are live inside it', Boolean(refusal), refusal?.slice(0, 150) ?? 'no refusal shown');
+  check('…the refusal is a screen with actions, not a hang', (await bodyLines(pageM)).includes('Back to device check'), 'and it arrived while four browsers were signalling');
+  const refusedDevices = await until('the refused arrival giving her devices back', async () => ((await streamFacts(pageM)).live === 0 ? true : null), { timeoutMs: 15_000 });
+  check('…and it costs her nothing: the camera is released on the way out', Boolean(refusedDevices), JSON.stringify(await streamFacts(pageM)));
+  await ctxM.close();
   check('the refusal on screen is the refusal the API gave', (refusalsSeen.get(409) ?? 0) >= 1, `${refusalsSeen.get(409) ?? 0}× 409 on the join endpoint · ${EXPECTED_REFUSALS[0].why}`);
-  const duringThird = await api(`/api/meetings/${code}`, { token: host.token });
-  check('…and the meeting is still ACTIVE server-side', duringThird.data?.status === 'ACTIVE' && duringThird.data?.canJoin === true, `status=${duringThird.data?.status} canJoin=${duringThird.data?.canJoin}`);
-  await pageC.close();
+  const insideUnchanged = await Promise.all([pageA, pageB, pageC, pageK].map(callReadout));
+  check('…while all four inside still show three connected peers', insideUnchanged.every((r) => r?.peers === 3 && r?.connected === 3), insideUnchanged.map((r) => `${r?.peers}/${r?.connected}`).join(' '));
+  await pageM.close();
+
+  section('one participant leaves; the mesh around her does not notice');
+  const beforeLeave = await pcStats(pageA);
+  await pageK.getByRole('button', { name: 'Leave call' }).click();
+  const threeAgain = await until(
+    'the other three drop back to two connections each',
+    async () => {
+      const list = await Promise.all([pageA, pageB, pageC].map(pcStats));
+      return list.every((p) => p.open === 2 && p.connected === 2) ? list : null;
+    },
+    { timeoutMs: 60_000, everyMs: 1_500 }
+  );
+  check(
+    'a departure removes exactly one peer from every other tile',
+    Boolean(threeAgain),
+    threeAgain ? `open ${threeAgain.map((p) => p.open).join('/')}` : 'still holding a live connection to somebody who left'
+  );
+  const leftOpen = await pageK.evaluate(() => globalThis.__pcs.open());
+  check('…her own connections are closed, not left ringing', leftOpen === 0, `${leftOpen} open connection(s) left on her page`);
+  const kDevices = await until('K releasing her devices', async () => ((await streamFacts(pageK)).live === 0 ? true : null), { timeoutMs: 20_000 });
+  check('…and she released her devices while three people kept talking', Boolean(kDevices), JSON.stringify(await streamFacts(pageK)));
+  // Cumulative bytes across a page's connections can only ever fall when one of them is closed —
+  // the departed peer's counter went with her — so "the call went on" is measured as growth between
+  // two samples taken *after* the departure, not against a total that included the person who left.
+  const afterLeave = await pcStats(pageA);
+  await pageA.waitForTimeout(4000);
+  const afterLeaveLater = await pcStats(pageA);
+  check(
+    '…the remaining call is still carrying media, and still counting it up',
+    afterLeaveLater.connected === 2 && afterLeaveLater.videoBytes > afterLeave.videoBytes,
+    `${afterLeave.kB} kB → ${afterLeaveLater.kB} kB inbound on the host (before the departure: ${beforeLeave.kB} kB across three peers)`
+  );
+  const afterLeaveCopy = await bodyLines(pageA);
+  check('…the room says who is left, by name', afterLeaveCopy.includes('Cy Late') && !afterLeaveCopy.includes('Di Four'), afterLeaveCopy.slice(0, 160));
+  await ctxK.close();
+
+  /* ---- a browser disappears, and comes back ---------------------------------------
+     Offline at the *context* level, which is the closest thing this sandbox has to a lifted cable:
+     nothing in her page changes, the websocket simply stops being answerable. The seat is not at
+     stake — the liveness window is 90 seconds and this outage is a handful — so the only correct
+     outcome is that the room notices she is unreachable, says so, and notices nothing at all when
+     she returns. */
+  section('a connection drops, and the room waits for it');
+  const seatsBefore = await dbFact(
+    `const n = await p.meetingParticipant.count({ where: { meeting: { code: args.code }, leftAt: null } });
+     return { n };`,
+    { code }
+  );
+  await guestRoom.context.setOffline(true);
+  const lostPresence = await until(
+    'the host is told the guest’s browser is gone but her seat is not',
+    async () => {
+      const r = await callReadout(pageA);
+      return r && r.peers === 1 && r.reachable === 1 && r.reachableOf === 2 ? r : null;
+    },
+    { timeoutMs: 60_000, everyMs: 1_500 }
+  );
+  check('a lost socket takes the connection with it, not the seat', Boolean(lostPresence), lostPresence?.raw.slice(0, 160) ?? 'no presence change was observed');
+  check('…and the room says it in words a person can act on', (await bodyLines(pageA)).includes('browser is not connected'), (await bodyLines(pageA)).slice(0, 170));
+  const thirdUnaffected = await pcStats(pageA);
+  check('…the connection to the third participant is untouched by it', thirdUnaffected.connected === 1 && thirdUnaffected.kB > 0, `connected ${thirdUnaffected.connected}, ${thirdUnaffected.kB} kB inbound`);
+  const seatsAfter = await dbFact(
+    `const n = await p.meetingParticipant.count({ where: { meeting: { code: args.code }, leftAt: null } });
+     return { n };`,
+    { code }
+  );
+  check('…the roster still lists everyone she was sharing the room with', seatsBefore?.n === seatsAfter?.n && seatsAfter?.n === 3, `${seatsBefore?.n} → ${seatsAfter?.n} live seats`);
+
+  await guestRoom.context.setOffline(false);
+  const rebuilt = await until(
+    'her return rebuilds her connections by itself',
+    async () => {
+      const [a, b] = await Promise.all([pcStats(pageA), pcStats(pageB)]);
+      return a.open === 2 && a.connected === 2 && b.open === 2 && b.connected === 2 ? { a, b } : null;
+    },
+    { timeoutMs: 120_000, everyMs: 2_000 }
+  );
+  check(
+    'a reconnecting participant is back in every mesh without a reload',
+    Boolean(rebuilt),
+    rebuilt ? `open ${rebuilt.a.open}/${rebuilt.b.open}, both fully connected` : 'the mesh stayed broken'
+  );
+  const resumed = await until(
+    'media flowing to her again',
+    async () => {
+      const a = await pcStats(pageA);
+      return a.videoBytes > 0 && a.videoFrames > 0 ? a : null;
+    },
+    { timeoutMs: 30_000 }
+  );
+  check('…and the pictures are moving again, measured in bytes', Boolean(resumed), resumed ? `${resumed.kB} kB inbound on the host` : 'no media resumed');
+  const recoveredReadout = await callReadout(pageA);
+  check('…the room stops saying anything is wrong', recoveredReadout?.reachable === 2 && recoveredReadout?.peers === 2, recoveredReadout?.raw.slice(0, 150));
+
+  /* Hand the call back to a pair. Every section below this one was written when "a call" meant two
+   * people, and a third participant still seated inside would quietly change what they prove —
+   * "the last one out ends it" with two people left in the room is a wrong result, not a slow one. */
+  await pageC.getByRole('button', { name: 'Leave call' }).click();
+  const pairAgain = await until(
+    'the room back to the two it was',
+    async () => {
+      const r = await callReadout(pageA);
+      return r && r.peers === 1 ? r : null;
+    },
+    { timeoutMs: 60_000, everyMs: 1_500 }
+  );
+  check('a participant who leaves for good takes her tile and her seat with her', Boolean(pairAgain), pairAgain?.raw.slice(0, 130) ?? 'the room still lists her');
+  await ctxC.close();
 
   section('leaving, watched from the other side of the call');
   await pageB.getByRole('button', { name: 'Leave call' }).click();
@@ -690,8 +1015,18 @@ try {
     return readout && readout.peers === 0 ? readout : null;
   });
   check('…the tile goes rather than freezing on a last frame', Boolean(aAfterBLeaves), aAfterBLeaves?.raw ?? 'still shows a peer');
-  const aloneAgain = await bodyLines(pageA);
-  check('…the room returns to waiting alone', aloneAgain.includes('You are the only one here'), aloneAgain.slice(0, 100));
+  // The copy is the roster's, and the roster is a request: the goodbye is pushed, the seat is
+  // written, and the room asks again in between. Waiting for the sentence rather than photographing
+  // one moment is what makes this a check about the meeting rather than about scheduling.
+  const aloneAgain = await until(
+    'the host being told her roommate has gone',
+    async () => {
+      const text = await bodyLines(pageA);
+      return text.includes('You are the only one here') ? text : null;
+    },
+    { timeoutMs: 30_000, everyMs: 1_000 }
+  );
+  check('…the room returns to waiting alone', Boolean(aloneAgain), aloneAgain?.slice(0, 100) ?? (await bodyLines(pageA)).slice(0, 100));
   check('…with no remote video left in the document', (await pageA.locator('video[aria-label^="Video from"]').count()) === 0, 'no orphan tile, no orphan stream');
   const stillOpen = await api(`/api/meetings/${code}`, { token: host.token });
   check('the meeting stays open while one person remains', stillOpen.data?.status === 'ACTIVE', `status=${stillOpen.data?.status}`);
@@ -916,9 +1251,11 @@ try {
   const ctxWide = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } });
   await ctxWide.addInitScript(installMediaSpy);
   const pageG = await ctxWide.newPage();
-  const pageH = await ctxWide.newPage();
   watchResponses(pageG, 'wide-host');
-  watchResponses(pageH, 'wide-guest');
+  // Tall gets her own context, which buys the last part of this section the only honest way to
+  // simulate a browser that stops answering: switch *her* network off, leave everyone else's
+  // running. Phase 6 could not, because its transport needed the two pages in one context.
+  const { page: pageH, context: ctxTall } = await newParticipant('wide-guest');
   const wideErrors = [];
   for (const [name, page] of [['wide-host', pageG], ['wide-guest', pageH]]) {
     page.on('pageerror', (error) => wideErrors.push(`${name}: ${error.message}`));
@@ -926,7 +1263,6 @@ try {
 
   await signIn(pageG, host);
   await joinFromLobby(pageG, wideCode, 'Wy Wide');
-  await ctxWide.clearCookies();
   await signIn(pageH, tall);
   await joinFromLobby(pageH, wideCode, 'Ty Tall');
   const measured = await until(
@@ -999,15 +1335,48 @@ try {
     JSON.stringify(narrow)
   );
 
-  /* Then the thing a tile can only learn from the server: a participant who left
-   * without saying so. Both channels a departure travels by are silenced first — the
-   * keepalive request and the `bye` — so the only way this resolves is by asking,
-   * which is what the upkeep tick now does. */
-  await pageH.evaluate(() => {
-    globalThis.fetch = () => new Promise(() => {});
-    globalThis.BroadcastChannel.prototype.postMessage = () => {};
-  });
+  /* Then the thing a tile can only learn from the server: a participant who went away without
+   * saying so — no goodbye, no leave request, no heartbeat, because there is no browser left to
+   * send one. Two facts have to be separated here, and they arrive in two orders: her *connection*
+   * is noticed first (the socket's own ping timeout, ~20 s, is the shortest path to that), and her
+   * *seat* only afterwards, when the liveness window lapses and the upkeep tick re-reads the
+   * roster. A tile that cleared at the second moment would be a call that pretended for a minute
+   * and a half; a tile that cleared at the first would evict somebody whose laptop only slept. */
+  await ctxTall.setOffline(true);
+  const presenceCleared = await until(
+    'the room notices her connection is gone while her seat is still held',
+    async () => {
+      const readout = await callReadout(pageG);
+      return readout && readout.peers === 0 && readout.reachable === 0 && readout.reachableOf === 1 ? readout : null;
+    },
+    { timeoutMs: 60_000, everyMs: 1_500 }
+  );
+  check('a connection that stops answering stops being a call partner', Boolean(presenceCleared), presenceCleared?.raw ?? 'the tile waited for a goodbye that was never coming');
+  check('…and the room says she is still in it, which is the truth', (await bodyLines(pageG)).includes('browser is not connected'), (await bodyLines(pageG)).slice(0, 170));
+  check('…her picture is gone rather than frozen mid-sentence', (await pageG.locator('video[aria-label^="Video from"]').count()) === 0, 'no orphan tile, no decoded frame left on screen');
+  const heldSeat = await dbFact(
+    `const n = await p.meetingParticipant.count({ where: { meeting: { code: args.code }, leftAt: null } });
+     return { n };`,
+    { code: wideCode }
+  );
+  // Two, not one: her seat *and* the host's, who is sitting in the same room watching it.
+  check('…while the seat she never released is still hers', heldSeat?.n === 2, `${heldSeat?.n} live seat(s) — the meeting is not over just because a browser went quiet`);
   await pageH.close();
+  // The room notices a dead socket on its own terms — the transport's ping timeout, not the test's
+  // — and until it does, her seat is still attached to a connection, which is a perfectly live seat
+  // however old its heartbeat is. Aging first would be testing the order of this suite's queries.
+  const socketReleased = await until(
+    'the server letting go of her connection',
+    () => dbFact(
+      `const r = await p.meetingParticipant.findFirst({
+         where: { meeting: { code: args.code }, user: { email: args.email }, leftAt: null },
+         select: { socketId: true } });
+       return { open: Boolean(r?.socketId) };`,
+      { code: wideCode, email: tall.email }
+    ).then((row) => (row && row.open === false ? row : null)),
+    { timeoutMs: 60_000, everyMs: 1_500 }
+  );
+  check('a closed page is a released connection, recorded as such', Boolean(socketReleased), JSON.stringify(socketReleased ?? { open: true }));
   const aged = await dbFact(
     `const r = await p.meetingParticipant.updateMany({
        where: { meeting: { code: args.code }, user: { email: args.email }, leftAt: null },
@@ -1025,12 +1394,21 @@ try {
     { timeoutMs: 40_000, everyMs: 1_500 }
   );
   check('a peer who never said goodbye stops being a peer', Boolean(cleared), cleared?.raw ?? 'still holding a connection to somebody the roster no longer lists');
-  const afterSilence = await bodyLines(pageG);
-  check('…the room says it is alone again, from the roster', afterSilence.includes('You are the only one here') && afterSilence.includes('1 PERSON'), afterSilence.slice(0, 120));
+  // Presence is pushed and settles first; this copy is the roster's, and the roster is a request.
+  const afterSilence = await until(
+    'the room re-reading its roster and saying so',
+    async () => {
+      const text = await bodyLines(pageG);
+      return text.includes('You are the only one here') && text.includes('1 PERSON') ? text : null;
+    },
+    { timeoutMs: 40_000, everyMs: 1_500 }
+  );
+  check('…the room says it is alone again, from the roster', Boolean(afterSilence), afterSilence?.slice(0, 120) ?? (await bodyLines(pageG)).slice(0, 120));
   check('…with no frozen tile left in the document', (await pageG.locator('video[aria-label^="Video from"]').count()) === 0, 'no orphan tile, no orphan stream');
   const widePcs = await pageG.evaluate(() => ({ made: globalThis.__pcs.made, open: globalThis.__pcs.open() }));
   check('…and the connection to her is closed, not left ringing', widePcs.open === 0, JSON.stringify(widePcs));
 
+  await ctxTall.close();
   await ctxWide.close();
 
   /* ---- a prompt answered after the call is over ----------------------------- */

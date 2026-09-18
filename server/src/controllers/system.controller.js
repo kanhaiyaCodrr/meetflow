@@ -15,10 +15,11 @@ const pkg = JSON.parse(readFileSync(path.join(__dirname, '..', '..', 'package.js
 
 // Bump only when the response envelope changes shape, since clients branch on it.
 const RESPONSE_FORMAT = 1;
-// Advisory only: the client never changes behaviour based on it. Bumped for Phase 6,
-// which adds the room endpoints below; the number exists so a deployment can be read
-// from /api/system/meta without reading the changelog.
-const PHASE = 6;
+// Advisory only: the client never changes behaviour based on it. Bumped for Phase 7, which adds
+// the signalling transport (on /socket.io, not in this list of REST routes — see the note in
+// routes/index.js); the number exists so a deployment can be read from /api/system/meta without
+// reading the changelog.
+const PHASE = 7;
 
 /**
  * Liveness/readiness in one cheap call. Returns 503 when MySQL is unreachable

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocalMedia } from './useLocalMedia';
 import { useRoomPeers } from './useRoomPeers';
 import { roomService } from '../services/roomService';
-import { createSignallingTransport, supportsSignalling } from '../services/webrtc/transports/broadcastChannel';
+import { createSignallingTransport } from '../services/webrtc/transports/socketIo';
 
 /**
  * What it takes to be in a call, in one hook: a seat on the server, the local
@@ -11,11 +11,18 @@ import { createSignallingTransport, supportsSignalling } from '../services/webrt
  * honest while the tab is open.
  *
  * The order is not arbitrary. Media is acquired before joining, because a seat is
- * capacity in a 1:1 meeting — taking one while a permission prompt is still open
- * would block the other person out of a call that may never start. Signalling is
- * opened after the join, because it needs the participant id the join returns, and
- * that id is also what makes the polite/impolite roles agree on both ends without
- * negotiating anything first.
+ * capacity — taking one while a permission prompt is still open would block somebody
+ * else out of a call that may never start, and a group meeting has more of those seats
+ * to lose. Signalling is opened after the join, because it needs the participant id the
+ * join returns, and that id is also what makes the polite/impolite roles agree on both
+ * ends without negotiating anything first.
+ *
+ * Two sources say who is in the room, and this hook keeps them apart on purpose. The
+ * roster from REST is membership: it survives a socket dying, and it is what a seat means.
+ * Presence from the signalling room is reachability: it is exact and immediate, and it
+ * says nothing about whether somebody still holds a seat. The mesh is built from the
+ * intersection, which is why a roommate whose laptop slept shows as unreachable for a
+ * moment instead of wedging a connection that cannot be answered.
  *
  * Leaving is covered from three directions, because a call ends three ways: the
  * button (`leave`, which awaits so the other side's tile clears immediately),
@@ -36,8 +43,8 @@ const PHASE = Object.freeze({
 const REFUSALS = Object.freeze({
   MEETING_FULL: {
     kind: 'full',
-    title: 'This meeting already has two people in it',
-    hint: 'Calls are one-to-one for now, so somebody has to leave before you can join.',
+    title: 'This meeting is full',
+    hint: 'Every seat in this call is taken, so somebody has to leave before you can join.',
   },
   MEETING_ENDED: { kind: 'ended', title: 'This meeting has ended', hint: 'Nobody is in it any more.' },
   MEETING_CANCELLED: { kind: 'cancelled', title: 'This meeting was cancelled', hint: 'It was cancelled before anyone could join.' },
@@ -70,6 +77,10 @@ function describeFailure(error) {
 }
 
 /** A stable empty list: the gated roster must not change identity on every render. */
+/** How long after a goodbye the room asks the roster once more, when the first answer
+ *  still listed the person who left: the seat is a database write, the announcement is not. */
+const LEAVE_REREAD_MS = 2_000;
+
 const EMPTY_ROOMMATES = [];
 
 export function useRoom({ code, intent = {} }) {
@@ -81,10 +92,21 @@ export function useRoom({ code, intent = {} }) {
   const [rtc, setRtc] = useState(null);
   const [failure, setFailure] = useState(null);
   const [note, setNote] = useState(null);
+  /** True while the current `note` is the shut-out sentence, so it is cleared only by its own
+   *  opposite and never stomps a note some other part of the room has a better claim to. */
+  const shutOutRef = useRef(false);
   const [offline, setOffline] = useState(false);
   // State, not a ref read during render: the transport is created in an effect, and
   // a ref would leave the readout saying "none" until something else re-rendered.
-  const [signalling, setSignalling] = useState({ available: supportsSignalling(), kind: null });
+  // State, not a ref read during render: the transport is created in an effect, and a ref would
+  // leave the readout saying "none" until something else re-rendered. `available` is not a
+  // capability test any more — since the transport is a connection, it means *this* call is
+  // admitted to its signalling room, which is the only condition under which feeding the mesh
+  // does something. `connected` is kept separately so the room can say "reconnecting" without
+  // implying the participant lost their seat, which they did not.
+  const [signalling, setSignalling] = useState({ available: false, kind: null, connected: false });
+  /** Who the signalling room says is reachable, or `null` while nobody has been admitted yet. */
+  const [presentIds, setPresentIds] = useState(null);
   const [leftAt, setLeftAt] = useState(null);
 
   // Read inside timers and event handlers, so those never depend on a render.
@@ -128,8 +150,8 @@ export function useRoom({ code, intent = {} }) {
         const described = describeFailure(joinResult.reason);
         // A refusal is an answer: there is no seat, so there is nothing to give back.
         // Anything else — the request died, a 5xx, an empty body — is a seat this page
-        // cannot rule out having taken, and an unreturned one holds a 1:1 meeting shut
-        // for the length of the liveness window. So it is handed back on the way out;
+        // cannot rule out having taken, and an unreturned one holds one of the room's
+        // seats for the length of the liveness window. So it is handed back on the way out;
         // `leave` is idempotent, and a seat that was never taken stays exactly as
         // untouched as it looks.
         if (described.kind === 'network' || described.kind === 'server') void roomService.leaveWithKeepalive(code);
@@ -166,7 +188,20 @@ export function useRoom({ code, intent = {} }) {
    * "Connecting…" until somebody reloads. Which half gets wedged is decided by the order of
    * two participant ids, so the bug would come and go with the room. One commit of waiting is
    * the whole fix — a peer that appears a moment later still appears. */
-  const meshRoommates = signalling.available ? roommates : EMPTY_ROOMMATES;
+  const meshRoommates = useMemo(() => {
+    if (!signalling.available) return EMPTY_ROOMMATES;
+    // Presence is authoritative the moment the transport reports it; a `null` is the brief window
+    // where we are admitted but the room's answer has not landed, and one commit of waiting is all
+    // it costs (the same rule that made Phase 6's gate necessary).
+    if (!presentIds) return EMPTY_ROOMMATES;
+    return roommates.filter((peer) => presentIds.has(peer.id));
+  }, [presentIds, roommates, signalling.available]);
+
+  /** Seated but unreachable: still a participant, still on the tile list, no connection possible. */
+  const unreachable = useMemo(() => {
+    if (!presentIds) return [];
+    return roommates.filter((peer) => !presentIds.has(peer.id)).map((peer) => peer.displayName || 'This participant');
+  }, [presentIds, roommates]);
 
   const peers = useRoomPeers({
     selfId: room?.participant?.id ?? '',
@@ -188,6 +223,15 @@ export function useRoom({ code, intent = {} }) {
   const roomRef = useRef(room);
   roomRef.current = room;
   const refreshingRef = useRef(false);
+  // A refresh asked for while one is already in flight used to be dropped. In a two-person call
+  // that was invisible; in a four-person mesh the events come in bursts, and dropping the one that
+  // says "somebody left" leaves a person on screen until the next scheduled read. So a coalesced
+  // request is remembered instead of lost, and answered by one more read as soon as the current
+  // one lands.
+  const rereadWantedRef = useRef(false);
+  const rereadForRef = useRef(null);
+  // One timer, for the moment a goodbye arrives before the seat it refers to is written.
+  const leaveRereadRef = useRef(null);
   const joiningRef = useRef(false);
   // `media` is a new object on every render; these two hold its stable actions so the
   // callbacks below can depend on the room rather than on each other render.
@@ -206,19 +250,41 @@ export function useRoom({ code, intent = {} }) {
    */
   const refreshRoster = useCallback(
     async (forId) => {
-      if (refreshingRef.current) return;
+      if (refreshingRef.current) {
+        rereadWantedRef.current = true;
+        if (forId) rereadForRef.current = forId;
+        return;
+      }
       refreshingRef.current = true;
+      let asking = forId ?? null;
+      /** The last roster this read actually applied, handed back so a caller can decide whether
+          the answer it was looking for is in it — see `onPeerLeft`. `null` means "no answer". */
+      let applied = null;
       try {
-        const data = await roomService.join(code, roomRef.current?.participant?.displayName ?? intent.displayName);
-        if (!data?.roster) return;
-        setRoom((prev) => (prev ? { ...prev, roster: data.roster, meeting: { ...prev.meeting, ...(data.meeting ?? {}) } } : prev));
-        if (forId && !data.roster.some((peer) => peer.id === forId)) peersRef.current.dropPeer(forId);
+        // One read, then any that were asked for while it was running, then stop: bounded by the
+        // number of events the room actually received, so a burst converges instead of looping.
+        do {
+          const data = await roomService.join(code, roomRef.current?.participant?.displayName ?? intent.displayName);
+          const wanted = rereadWantedRef.current;
+          const trailing = rereadForRef.current;
+          rereadWantedRef.current = false;
+          rereadForRef.current = null;
+          if (data?.roster) {
+            applied = data.roster;
+            setRoom((prev) => (prev ? { ...prev, roster: data.roster, meeting: { ...prev.meeting, ...(data.meeting ?? {}) } } : prev));
+            if (asking && !data.roster.some((peer) => peer.id === asking)) peersRef.current.dropPeer(asking);
+          }
+          asking = wanted ? (trailing ?? asking) : null;
+        } while (asking);
       } catch {
         // A roster that could not be re-read is the room we already have. The
         // heartbeat and the next bye are what surface a real problem, in words.
       } finally {
         refreshingRef.current = false;
+        rereadWantedRef.current = false;
+        rereadForRef.current = null;
       }
+      return applied;
     },
     [code, intent.displayName]
   );
@@ -261,12 +327,36 @@ export function useRoom({ code, intent = {} }) {
       },
       onPeerJoined: (id) => {
         if (!id) return;
+        // Presence is *maintained*, not only seeded. `meeting:participants` lists who is reachable
+        // at the moment this browser joined, and nobody re-sends it when the room grows — so without
+        // this line the newcomer would be reachable for her (she was told about everyone) and
+        // unreachable for everybody already inside, and only one half of the pair would ever offer.
+        setPresentIds((prev) => new Set([...(prev ?? []), id]));
         if (rosterIdsRef.current.has(id)) {
           const known = (roomRef.current?.roster ?? []).find((peer) => peer.id === id);
           peersRef.current?.ensurePeer(id, known?.displayName ?? '');
           return;
         }
         void refreshRoster(id);
+      },
+      onPresence: (ids) => setPresentIds(new Set(ids)),
+      onPeerState: (id, state) => peersRef.current?.setPeerState(id, state),
+      onStatus: (status) => {
+        // Shut out, as opposed to briefly away: `connect_error` before the first admission means no
+        // media connection of any kind can be built, and a room that only says "waiting" hides why.
+        if (status.neverAdmitted && !shutOutRef.current) {
+          shutOutRef.current = true;
+          setNote("This browser could not reach this meeting's signalling, so no call can be set up. Your seat is held; check that the API is running.");
+        } else if (!status.neverAdmitted && shutOutRef.current) {
+          shutOutRef.current = false;
+          setNote(null);
+        }
+        setSignalling((prev) => ({
+          ...prev,
+          kind: transport.kind,
+          connected: Boolean(status?.connected),
+          available: Boolean(status?.connected && status?.admitted),
+        }));
       },
       onError: (error) => {
         setNote(
@@ -275,33 +365,72 @@ export function useRoom({ code, intent = {} }) {
       },
       onPeerLeft: (id) => {
         if (!id) return;
+        // The mirror of the line above: this event means the *connection* went away, so she is no
+        // longer reachable, which is not the same as no longer being in the meeting — see below.
+        setPresentIds((prev) => {
+          if (!prev) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
         peersRef.current?.dropPeer(id);
-        // The tile is removed by the roster, not by the bye: whoever says they are
-        // gone is not necessarily gone for the meeting (a stray message on a shared
-        // channel, or a page that is closing while still seated). Re-reading the
-        // roster settles it — and if the server still lists them, the mesh rebuilds
-        // the connection rather than leaving an empty space where a person was.
-        void refreshRoster(id);
+        // The tile is removed by the roster, not by the departure: a lost connection is not a
+        // lost seat, and the difference is the whole reason presence and membership are two
+        // things. Somebody whose wifi blinked is still in the meeting and will be reconnected
+        // the moment their socket returns; somebody who left is dropped by the roster a request
+        // later. Re-reading it settles which one happened, and if the server still lists them the
+        // mesh rebuilds the connection instead of leaving an empty space where a person was.
+        void refreshRoster(id).then((roster) => {
+          // The goodbye is a socket event and the seat is a row, so the announcement can overtake
+          // the commit: for a moment it is true that she is seated and unreachable, and the room
+          // says exactly that. It should not be the last thing it says. One more read, shortly, and
+          // the scheduled upkeep tick covers anything beyond it.
+          if (!roster?.some((peer) => peer.id === id)) return;
+          if (leaveRereadRef.current) clearTimeout(leaveRereadRef.current);
+          leaveRereadRef.current = setTimeout(() => {
+            leaveRereadRef.current = null;
+            void refreshRoster(id);
+          }, LEAVE_REREAD_MS);
+        });
       },
     });
 
     if (!transport) {
-      setSignalling({ available: false, kind: null });
-      setNote('This browser cannot reach the other participant, so you are in the room without a connection.');
+      // No signalling engine in this runtime at all — a room you can be seated in and cannot
+      // call from. Said plainly, in the plural, because the mesh never has one "other participant".
+      setSignalling({ available: false, kind: null, connected: false });
+      setNote("This browser cannot open a signalling connection at all, so your seat is held but no call can be set up.");
       return undefined;
     }
 
     transportRef.current = transport;
-    setSignalling({ available: true, kind: transport.kind });
+    setSignalling((prev) => ({ ...prev, kind: transport.kind }));
     transport.announce();
 
     return () => {
+      if (leaveRereadRef.current) {
+        clearTimeout(leaveRereadRef.current);
+        leaveRereadRef.current = null;
+      }
       transport.leave();
       transport.close();
       transportRef.current = null;
-      setSignalling((prev) => (prev.kind === null ? prev : { available: prev.available, kind: null }));
+      setPresentIds(null);
+      setSignalling((prev) => (prev.kind === null ? prev : { available: false, connected: false, kind: null }));
     };
   }, [code, phase, room?.meeting?.code, room?.participant?.id, refreshRoster]);
+
+  /* --- what this participant looks like to everybody else ----------------------
+
+     The flags are published, never inferred. A muted sender does not disable the receiver's
+     track — it stops sending frames on it — so `hasAudio` on a remote stream answers "is there
+     a track", which is a media fact, and "is their microphone on" is an intention. Only the
+     person who owns the microphone knows which one it is, so they are the one who says it. */
+
+  useEffect(() => {
+    if (!signalling.available) return;
+    transportRef.current?.publishState?.({ audio: media.audioEnabled, video: media.videoEnabled });
+  }, [media.audioEnabled, media.videoEnabled, signalling.available]);
 
   /* --- the lobby's toggles carry over ---------------------------------------- */
 
@@ -499,6 +628,7 @@ export function useRoom({ code, intent = {} }) {
     rtc,
     offline,
     signalling,
+    unreachable,
     webRtcSupported: peers.supported,
     media,
     devicesReady,

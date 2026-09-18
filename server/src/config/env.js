@@ -49,6 +49,16 @@ const envSchema = z
 
     WEBRTC_ICE_SERVERS: z.string().optional(),
 
+    /**
+     * How many live seats one meeting holds. Phase 7 turns the call into a mesh, so this stops being
+     * a constant inside the membership service: a full mesh costs every participant one connection
+     * per roommate, which is a capacity the operator decides and the browser pays for. The ceiling
+     * is deliberately low and honest — eight is where a laptop-driven mesh stops being a call — and
+     * the value is published to clients through `/api/system/webrtc-config`, so the room's own idea
+     * of "full" is never a client guess.
+     */
+    MEETING_MAX_PARTICIPANTS: z.coerce.number().int().min(2).max(8).default(4),
+
     // Refresh-token cookie. `auto` means Secure whenever the API itself is not
     // being run over plain http, which keeps local http://localhost working
     // while refusing to send the cookie in cleartext on a real deployment.
@@ -215,6 +225,10 @@ const config = Object.freeze({
 
   webrtc: Object.freeze({
     iceServers: parseIceServers(raw.WEBRTC_ICE_SERVERS),
+  }),
+
+  room: Object.freeze({
+    capacity: raw.MEETING_MAX_PARTICIPANTS,
   }),
 
   rateLimit: Object.freeze({

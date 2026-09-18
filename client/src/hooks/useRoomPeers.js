@@ -56,6 +56,11 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
         state: entry.state,
         hasVideo: entry.hasVideo,
         hasAudio: entry.hasAudio,
+        // What the participant says about their own devices, which is not the same question as
+        // whether a track exists — see `setPeerState`. `null` means they have not told us yet,
+        // and a tile must not turn that into a red icon.
+        micOn: entry.micOn,
+        camOn: entry.camOn,
         remoteStream: entry.remoteStream,
         stats: entry.stats,
         note: entry.note,
@@ -89,6 +94,8 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
         state: 'new',
         hasVideo: false,
         hasAudio: false,
+        micOn: null,
+        camOn: null,
         note: null,
         stats: null,
         remoteStream: null,
@@ -148,6 +155,24 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
       return entry;
     },
     [iceServers, patch, publish, selfId]
+  );
+
+  /**
+   * What a participant's microphone and camera are doing, as they themselves report it.
+   *
+   * The mesh cannot learn this from media: muting a sender stops frames without disabling the
+   * receiver's track, so `hasAudio` answers "does this stream carry audio" and never "are they
+   * muted". Muting a *local* track also does not propagate. So the only honest source is the
+   * participant, relayed verbatim — and a room of six is exactly where guessing stops working.
+   */
+  const setPeerState = useCallback(
+    (id, state) => {
+      const entry = handlesRef.current.get(id);
+      if (!entry || !state) return false;
+      patch(id, { micOn: state.audio, camOn: state.video });
+      return true;
+    },
+    [patch]
   );
 
   const dropPeer = useCallback(
@@ -308,6 +333,7 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
     ensurePeer,
     dropPeer,
     feedSignal,
+    setPeerState,
     restartAll,
     sayGoodbyeAll,
     closeAll,
