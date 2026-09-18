@@ -69,6 +69,9 @@ function describeFailure(error) {
   };
 }
 
+/** A stable empty list: the gated roster must not change identity on every render. */
+const EMPTY_ROOMMATES = [];
+
 export function useRoom({ code, intent = {} }) {
   const skipCheck = intent.camera === 'not-checked' && intent.microphone === 'not-checked';
   const media = useLocalMedia({ autoStart: !skipCheck && Boolean(code) });
@@ -123,6 +126,13 @@ export function useRoom({ code, intent = {} }) {
 
       if (joinResult.status === 'rejected') {
         const described = describeFailure(joinResult.reason);
+        // A refusal is an answer: there is no seat, so there is nothing to give back.
+        // Anything else — the request died, a 5xx, an empty body — is a seat this page
+        // cannot rule out having taken, and an unreturned one holds a 1:1 meeting shut
+        // for the length of the liveness window. So it is handed back on the way out;
+        // `leave` is idempotent, and a seat that was never taken stays exactly as
+        // untouched as it looks.
+        if (described.kind === 'network' || described.kind === 'server') void roomService.leaveWithKeepalive(code);
         setFailure(described);
         setPhase(described.phase);
         return false;
@@ -149,12 +159,21 @@ export function useRoom({ code, intent = {} }) {
 
   const send = useCallback((to, payload) => transportRef.current?.send(to, payload), []);
 
+  /* The mesh is fed the roster only once the signalling channel is open. `negotiationneeded`
+   * fires exactly once per change, and an offer produced before there is a channel to put it
+   * on reaches nobody: the polite half then rolls over an offer that never arrives, the
+   * impolite half waits for one that was already thrown away, and both tiles sit on
+   * "Connecting…" until somebody reloads. Which half gets wedged is decided by the order of
+   * two participant ids, so the bug would come and go with the room. One commit of waiting is
+   * the whole fix — a peer that appears a moment later still appears. */
+  const meshRoommates = signalling.available ? roommates : EMPTY_ROOMMATES;
+
   const peers = useRoomPeers({
     selfId: room?.participant?.id ?? '',
     iceServers: rtc?.iceServers ?? [],
     localStream: media.stream,
     send,
-    roommates,
+    roommates: meshRoommates,
   });
   peersRef.current = peers;
 
@@ -338,9 +357,18 @@ export function useRoom({ code, intent = {} }) {
 
     // `min(beatMs, 5s)` is also the stats cadence: two different needs, one timer,
     // so a connected call reports frames without a second interval running.
+    let ticks = 0;
     const timer = setInterval(() => {
       void beat();
       if ((peersRef.current?.peerCount ?? 0) > 0) void peersRef.current.collectStats();
+
+      // A `bye` only arrives from a page that gets to say it. A tab that is killed,
+      // a reload that never finishes, a laptop that sleeps — none of those announce
+      // anything, and the roster the survivor is holding predates them, so its tile
+      // and its connection would stay open indefinitely. Every fourth tick the room
+      // asks the server who is here; the reconciliation effect does the rest.
+      ticks += 1;
+      if (ticks % 4 === 0 && (roomRef.current?.roster?.length ?? 0) > 1) void refreshRoster();
     }, Math.min(beatMs, 5_000));
 
     const onVisible = () => {
@@ -353,7 +381,7 @@ export function useRoom({ code, intent = {} }) {
       clearInterval(timer);
       document.removeEventListener?.('visibilitychange', onVisible);
     };
-  }, [code, phase, rtc?.room?.heartbeatIntervalMs]);
+  }, [code, phase, refreshRoster, rtc?.room?.heartbeatIntervalMs]);
 
   /* --- leaving: three ways, one seat to give back ---------------------------- */
 
@@ -409,7 +437,14 @@ export function useRoom({ code, intent = {} }) {
   // microphone are let go of here, so a page that is not in a conversation is never
   // the reason a camera light is on. `stop()` is a no-op when nothing was acquired.
   useEffect(() => {
-    if (phase === PHASE.LEFT || phase === PHASE.REFUSED || phase === PHASE.UNAVAILABLE) stopMediaRef.current();
+    if (phase !== PHASE.LEFT && phase !== PHASE.REFUSED && phase !== PHASE.UNAVAILABLE) return;
+    // Connections first, devices second — and both on *every* exit, not just the
+    // button. A participant the heartbeat evicted used to keep their
+    // RTCPeerConnection open with their camera attached to it: still sending media
+    // into a room the server says they are not in, with nothing left to close it
+    // because the room screen stays mounted to show why they were refused.
+    peersRef.current?.closeAll();
+    stopMediaRef.current();
   }, [phase]);
 
   /* --- controls -------------------------------------------------------------- */

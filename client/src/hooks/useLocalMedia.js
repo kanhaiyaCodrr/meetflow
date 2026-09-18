@@ -107,6 +107,10 @@ export function useLocalMedia({ autoStart = true } = {}) {
   }, []);
 
   const stop = useCallback(() => {
+    // Orphan whatever request is still in the air: `request` refuses to adopt a stream
+    // whose id is no longer current, which is the only thing standing between a prompt
+    // answered *after* leaving and a camera that stays on for a call that is over.
+    requestIdRef.current += 1;
     releaseStream(streamRef.current);
     streamRef.current = null;
     setState((prev) => ({

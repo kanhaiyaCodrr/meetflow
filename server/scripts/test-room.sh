@@ -13,7 +13,8 @@
 #     (SCHEDULED -> ACTIVE -> ENDED, startedAt/endedAt written once);
 #   * an abandoned tab stops owning a seat once its heartbeat lapses;
 #   * the ICE configuration the SPA needs goes only to authenticated participants,
-#     while the public snapshot stays as empty as it was;
+#     while the public snapshot stays as empty as it was, and a value the browser
+#     would reject is caught at boot instead of reaching a room;
 #   * the Phase 3–5 contracts (resolve, share, QR, auth) are untouched, and nothing
 #     media-shaped, device-shaped or signalling-shaped is stored anywhere.
 #
@@ -303,6 +304,54 @@ check "the public snapshot prints no relay host" "0" "$(printf '%s' "$PUBLIC_CFG
 check "…counts the servers without listing them" 2 "$(printf '%s' "$PUBLIC_CFG" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{console.log(JSON.parse(s).data.iceServerCount)})')" "a count is a fact, a list is a capability"
 check "…and never the credential" "0" "$(printf '%s' "$PUBLIC_CFG" | grep -c 's3cr3t-turn-9f2c\|room-user' || true)"
 check "…and no client bundle has to know any of it" "0" "$(grep -rl 'stun:\|turn:' ../client/src 2>/dev/null | wc -l | tr -d ' ')" "ICE arrives from /api/system/webrtc-config at room entry"
+
+# Boot-time parsing of WEBRTC_ICE_SERVERS, exercised on the real config module. A
+# browser rejects this list inside `new RTCPeerConnection(...)`, so an unusable entry
+# would otherwise surface as a failed call in every participant's room; the point of
+# validating at boot is that the operator sees it and the participants do not.
+ICEJSON=$(node -e '
+const { parseIceServers, describeIceEntry } = require("./src/config/env");
+const run = (input) => {
+  const notes = [];
+  const real = console.error;
+  console.error = (m) => notes.push(String(m));
+  let out;
+  try { out = parseIceServers(input); } finally { console.error = real; }
+  return { out, notes };
+};
+const LEAK = "s3cr3t-parser-77";
+const cases = {
+  valid: run(`[{"urls":["stun:meetflow.test:3478"]}]`),
+  typoKey: run(`[{"url":"stun:typo"}]`),
+  badScheme: run(`[{"urls":"http://not-an-ice-url"}]`),
+  notArray: run("{}"),
+  emptyArray: run("[]"),
+  withCredential: run(JSON.stringify([{ urls: "http://nope", username: "room-user", credential: LEAK }])),
+};
+const flat = {};
+for (const [name, c] of Object.entries(cases)) {
+  const first = c.out[0] ?? {};
+  flat[name + "_count"] = String(c.out.length);
+  flat[name + "_first"] = String(Array.isArray(first.urls) ? first.urls[0] : first.urls);
+  flat[name + "_notes"] = String(c.notes.length);
+  flat[name + "_note"] = c.notes[0] ?? "";
+}
+flat.leakInLogs = Object.values(cases).some((c) => c.notes.some((n) => n.includes(LEAK))) ? "yes" : "no";
+flat.acceptsGood = describeIceEntry({ urls: ["stun:x"] }) === null ? "yes" : "no";
+flat.rejectsShapes = [null, "string", [], { urls: [] }, { urls: ["stun:ok", ""] }].every((v) => describeIceEntry(v) !== null) ? "yes" : "no";
+console.log(JSON.stringify(flat));
+' 2>/dev/null)
+iceval() { printf '%s' "$ICEJSON" | ICE_KEY="$1" node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{console.log(JSON.parse(s||"{}")[process.env.ICE_KEY]??"")})'; }
+
+check "7.1 a usable configuration passes through untouched" "stun:meetflow.test:3478" "$(iceval valid_first)" "$(iceval valid_count) entry, $(iceval valid_notes) warning(s): nothing to say when nothing is wrong"
+check "…and a mistyped key is named, not forwarded" "1" "$(iceval typoKey_count)" "$(iceval typoKey_note)"
+check "…the message says what to type" "yes" "$(iceval typoKey_note | grep -qF 'the key is `urls`, not `url`' && echo yes)" "$(iceval typoKey_note)"
+check "…a URL of another scheme is rejected the same way" "1" "$(iceval badScheme_count)" "$(iceval badScheme_note)"
+check "…and a value that is not a list falls back instead of vanishing" "stun:stun.l.google.com:19302" "$(iceval notArray_first)" "$(iceval notArray_note)"
+check "…so an empty list is still a usable room" "1" "$(iceval emptyArray_count)" "$(iceval emptyArray_note)"
+check "…with the fallback the room would have had anyway" "yes" "$(iceval acceptsGood)" "the shape a browser accepts is the shape kept"
+check "…and the shapes it would reject are named as rejected" "yes" "$(iceval rejectsShapes)" "null, a bare string, an empty list, an empty url, an empty entry in a list"
+check "…no warning ever prints a credential" "no" "$(iceval leakInLogs)" "$(iceval withCredential_note) — the entry carried a TURN password, the log carries its index"
 
 echo
 echo "=== 8. nothing media-shaped was stored ==="

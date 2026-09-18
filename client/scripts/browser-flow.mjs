@@ -53,8 +53,33 @@ const environment = [];
 const EXPECTED_REFUSALS = [
   { status: 409, path: /\/api\/meetings\/[^/]+\/join$/, why: 'a third participant is refused a full room' },
   { status: 401, path: /\/api\/auth\/refresh$/, why: 'a hard reload refreshing the session twice' },
+  { status: 401, path: /\/api\/meetings\/[^/]+\/leave$/, why: 'the pagehide keepalive that raced a deliberate sign-out' },
+  { status: 502, path: /\/api\/meetings\/[^/]+\/join$/, why: 'the join whose response this flow drops on purpose' },
 ];
 const refusalsSeen = new Map();
+const throttled = { auth: 0 };
+
+/**
+ * Every deliberate refusal is counted, and every other 4xx/5xx is a problem worth a
+ * FAIL — except the dev credential limiter: this suite signs many accounts in and out of
+ * one IP, and `AUTH_RATE_LIMIT_MAX` is deliberately 10 per window in development. A 429
+ * there is the sandbox running out of patience, not the app doing something wrong, and
+ * it is reported as such so a timeout can be read for what it is.
+ */
+function watchResponses(page, name = 'page') {
+  page.on('response', (response) => {
+    if (response.status() < 400) return;
+    const url = new URL(response.url());
+    if (response.status() === 429 && url.pathname.startsWith('/api/auth')) {
+      throttled.auth += 1;
+      environment.push(`${name} 429 on ${url.pathname} (dev credential limiter · ${throttled.auth}× — restart the API to reset the window)`);
+      return;
+    }
+    const expected = EXPECTED_REFUSALS.find((entry) => entry.status === response.status() && entry.path.test(url.pathname));
+    if (expected) refusalsSeen.set(expected.status, (refusalsSeen.get(expected.status) ?? 0) + 1);
+    else classify(`${name} unexpected response`, `${response.status()} ${url.pathname}`);
+  });
+}
 
 function check(name, ok, evidence = '') {
   if (ok) {
@@ -188,6 +213,16 @@ async function streamFacts(page) {
   }));
 }
 
+/** The device half of a two-sided failure: bytes never move if nobody has a live track. */
+async function trackStates(page) {
+  return page.evaluate(() =>
+    globalThis.__streams
+      .flatMap((stream) => stream.getTracks())
+      .map((track) => `${track.kind}:${track.readyState}${track.enabled ? '' : ':off'}`)
+      .join(',')
+  );
+}
+
 async function signIn(page, user) {
   await page.goto(`${ORIGIN}/login`, { waitUntil: 'domcontentloaded' });
   await page.fill('input[type="email"]', user.email);
@@ -205,7 +240,10 @@ async function signIn(page, user) {
 async function joinFromLobby(page, code, displayName) {
   await page.goto(`${ORIGIN}/meet/${code}`, { waitUntil: 'domcontentloaded' });
   const nameInput = page.locator('input[name="displayName"]');
-  await nameInput.waitFor({ timeout: 15_000 });
+  await nameInput.waitFor({ timeout: 15_000 }).catch(async () => {
+    // Without this, a lobby that never rendered looks identical to a slow one.
+    throw new Error(`no pre-join screen for ${code} on ${page.url()} · ${(await bodyLines(page).catch(() => '(no body)')).slice(0, 160)}`);
+  });
   if ((await nameInput.inputValue()) === '') await nameInput.fill(displayName);
 
   const joinButton = page.locator('form button[type="submit"]');
@@ -239,12 +277,114 @@ function installMediaSpy() {
       });
   }
 
+  // Connection accounting, for assertions about teardown rather than about media: a
+  // room that is over must not leave a live `RTCPeerConnection` holding this
+  // participant's camera. Wrapped here, in the test harness, not in the app.
+  const RealPC = globalThis.RTCPeerConnection;
+  globalThis.__pcs = { made: 0, list: [], open: () => globalThis.__pcs.list.filter((r) => r.open).length };
+  if (typeof RealPC === 'function') {
+    globalThis.RTCPeerConnection = function TrackedPeerConnection(...args) {
+      const pc = new RealPC(...args);
+      const record = { open: true, pc };
+      globalThis.__pcs.made += 1;
+      globalThis.__pcs.list.push(record);
+      const realClose = pc.close.bind(pc);
+      pc.close = () => {
+        record.open = false;
+        return realClose();
+      };
+      return pc;
+    };
+    globalThis.RTCPeerConnection.prototype = RealPC.prototype;
+  }
+
   const originalError = console.error;
   console.error = (...args) => {
     report('console.error', args.join(' '));
     originalError(...args);
   };
   globalThis.addEventListener?.('unhandledrejection', (event) => report('unhandledrejection', event.reason?.message ?? event.reason));
+}
+
+/**
+ * One database write, in the same way the cleanup at the end reaches Prisma: a child
+ * process reading `server/.env` for the connection string. Needed by a test that has to
+ * stand in for something time does slowly — a seat whose heartbeat stopped.
+ */
+function dbFact(body, args = {}) {
+  const prismaPath = path.join(clientRoot, '..', 'server', 'node_modules', '@prisma', 'client');
+  const envPath = path.join(clientRoot, '..', 'server', '.env');
+  const source = `
+const { PrismaClient } = require(${JSON.stringify(prismaPath)});
+const { readFileSync } = require('node:fs');
+const env = readFileSync(${JSON.stringify(envPath)}, 'utf8');
+process.env.DATABASE_URL = /^DATABASE_URL="?([^"\\n]+)"?/m.exec(env)[1];
+const p = new PrismaClient();
+const args = JSON.parse(process.env.DB_ARGS || '{}');
+(async () => {
+  const out = await (async (p, args) => {${body}})(p, args);
+  process.stdout.write(JSON.stringify(out ?? null));
+  await p.$disconnect();
+})().catch(async (error) => {
+  process.stderr.write(String(error?.message ?? error));
+  await p.$disconnect().catch(() => {});
+  process.exit(1);
+});`;
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', source], {
+      env: { ...process.env, DB_ARGS: JSON.stringify(args) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      err += chunk;
+    });
+    child.on('exit', (code) => {
+      if (code === 0) resolve(JSON.parse(out || 'null'));
+      else reject(new Error(`db fact failed (${code}): ${err.slice(0, 200)}`));
+    });
+  });
+}
+
+/**
+ * The browser's own numbers for the connections this page made, read straight off
+ * `getStats`. Deliberately not the on-screen readout: the readout is a sample the page
+ * takes every couple of seconds, and a test that waits on it is measuring how often the
+ * app polls itself. `bytesReceived` and `framesDecoded` are what "media arrived" means.
+ */
+function pcStats(page) {
+  return page.evaluate(async () => {
+    const pcs = globalThis.__pcs.list.map((r) => r.pc).filter(Boolean);
+    const out = { pcs: pcs.length, connected: 0, videoBytes: 0, videoFrames: 0, audioBytes: 0, rttMs: null, states: [] };
+
+    for (const pc of pcs) {
+      out.states.push(pc.connectionState);
+      if (pc.connectionState === 'connected') out.connected += 1;
+      const report = await pc.getStats().catch(() => null);
+      if (!report) continue;
+      report.forEach((entry) => {
+        if (entry.type === 'inbound-rtp') {
+          const isVideo = entry.kind === 'video' || entry.mediaType === 'video';
+          if (isVideo) {
+            out.videoBytes += entry.bytesReceived ?? 0;
+            out.videoFrames += entry.framesDecoded ?? 0;
+          } else {
+            out.audioBytes += entry.bytesReceived ?? 0;
+          }
+        } else if (entry.type === 'candidate-pair' && entry.state === 'succeeded' && typeof entry.currentRoundTripTime === 'number') {
+          out.rttMs = Math.round(entry.currentRoundTripTime * 1000);
+        }
+      });
+    }
+
+    out.kB = Math.round((out.videoBytes / 1024) * 10) / 10;
+    return out;
+  });
 }
 
 /** No horizontal overflow, measured rather than trusted from the class names. */
@@ -338,12 +478,7 @@ try {
       }
       classify(`${name} console.error`, message.text());
     });
-    page.on('response', (response) => {
-      if (response.status() < 400) return;
-      const expected = EXPECTED_REFUSALS.find((entry) => entry.status === response.status() && entry.path.test(new URL(response.url()).pathname));
-      if (expected) refusalsSeen.set(expected.status, (refusalsSeen.get(expected.status) ?? 0) + 1);
-      else classify(`${name} unexpected response`, `${response.status()} ${new URL(response.url()).pathname}`);
-    });
+    watchResponses(page, name);
   }
 
   section('one participant: a room, alone');
@@ -388,30 +523,41 @@ try {
   // sampler stops getting a turn, the readout freezes at its last sample, and the test
   // would be measuring its own interference instead of the call.
   const aSees = await until(
-    'the host sees the guest connected with frames decoding',
+    "the host's browser reporting the guest's media arriving",
     async () => {
-      const readout = await callReadout(pageA);
-      return readout && readout.connected === 1 && readout.frames > 0 ? readout : null;
+      const stats = await pcStats(pageA);
+      return stats.connected === 1 && stats.videoBytes > 0 && stats.videoFrames > 0 ? stats : null;
     },
-    { everyMs: 1_500 }
+    { timeoutMs: 40_000, everyMs: 1_000 }
   );
   const bSees = await until(
-    'the guest sees the host connected with frames decoding',
+    "the guest's browser reporting the host's media arriving",
     async () => {
-      const readout = await callReadout(pageB);
-      return readout && readout.connected === 1 && readout.frames > 0 ? readout : null;
+      const stats = await pcStats(pageB);
+      return stats.connected === 1 && stats.videoBytes > 0 && stats.videoFrames > 0 ? stats : null;
     },
-    { everyMs: 1_500 }
+    { timeoutMs: 40_000, everyMs: 1_000 }
   );
   check(
     'video bytes arrived in both directions',
     Boolean(aSees && bSees && aSees.kB > 0 && bSees.kB > 0),
-    `host←${aSees?.kB} kB (${aSees?.frames} frames) · guest←${bSees?.kB} kB (${bSees?.frames} frames)`
+    `host←${aSees?.kB} kB (${aSees?.videoFrames} frames) · guest←${bSees?.kB} kB (${bSees?.videoFrames} frames)`
+  );
+  check(
+    '…audio too, which no screenshot can show',
+    Boolean(aSees && bSees && aSees.audioBytes > 0 && bSees.audioBytes > 0),
+    `host←${aSees?.audioBytes} B · guest←${bSees?.audioBytes} B`
+  );
+  check(
+    'one roommate means one live connection, not two',
+    aSees?.pcs === 1 && bSees?.pcs === 1,
+    `made=${await pageA.evaluate(() => globalThis.__pcs.made)}/${await pageB.evaluate(() => globalThis.__pcs.made)} · open=${await pageA.evaluate(() => globalThis.__pcs.open())}/${await pageB.evaluate(() => globalThis.__pcs.open())}`
   );
 
   const remoteA = await videoFacts(pageA, 'Bo Guest');
   const remoteB = await videoFacts(pageB, 'Ada Host');
   check('each sees the other, named', Boolean(remoteA && remoteB), `host's tile: ${JSON.stringify(remoteA)?.slice(0, 96)}`);
+
   check('…the remote picture has real dimensions', remoteA?.videoWidth > 0 && remoteA?.videoHeight > 0, `${remoteA?.videoWidth}×${remoteA?.videoHeight}`);
   check('…on a live stream attached to the element', remoteA?.hasStream === true, `srcObject=${remoteA?.hasStream} tracks=${JSON.stringify(remoteA?.tracks)}`);
   check('…and the other side is the same', remoteB?.videoWidth > 0 && remoteB?.readyState >= 2, `${remoteB?.videoWidth}×${remoteB?.videoHeight} readyState=${remoteB?.readyState}`);
@@ -427,14 +573,43 @@ try {
   const climbed = await until(
     'the decoded-frame count climbing',
     async () => {
-      const readout = await callReadout(pageA);
-      return readout && readout.frames > aSees.frames ? readout : null;
+      const stats = await pcStats(pageA);
+      return stats.videoFrames > aSees.videoFrames ? stats : null;
     },
-    { timeoutMs: 15_000, everyMs: 1_500 }
+    { timeoutMs: 15_000, everyMs: 1_000 }
   );
-  check('…with the decoded-frame count still climbing', Boolean(climbed), `frames ${aSees.frames} → ${climbed?.frames ?? '(never)'}`);
+  check('…with the decoded-frame count still climbing', Boolean(climbed), `frames ${aSees.videoFrames} → ${climbed?.videoFrames ?? '(never)'}`);
   const words = await bodyLines(pageA);
   check('the room says media is flowing, in words', words.includes('Audio and video are flowing'), words.slice(0, 140));
+
+  /* A retry is a person asking for one more attempt, and an attempt costs the connection
+   * real work. The manual allowance exists so the asking is bounded: the fifth press is
+   * honoured, the sixth is refused *in words* rather than quietly doing nothing — and the
+   * five that were granted must not break the call that is already working. */
+  const retryButton = pageA.getByRole('button', { name: 'Retry connection' });
+  let bodyAfterRetries = '';
+  for (let press = 0; press < 6; press += 1) {
+    await retryButton.click({ timeout: 8_000 });
+    bodyAfterRetries = await bodyLines(pageA);
+  }
+  check(
+    'a sixth retry is refused out loud instead of spinning',
+    bodyAfterRetries.includes('used its retries'),
+    bodyAfterRetries.match(/used its retries[^]{0,70}/i)?.[0]?.replace(/\s+/g, ' ').slice(0, 150) ?? 'nothing said after six presses'
+  );
+  const survivedRetries = await until(
+    'media still arriving after five ICE restarts',
+    async () => {
+      const stats = await pcStats(pageA);
+      return stats.connected === 1 && stats.videoFrames > 0 ? stats : null;
+    },
+    { timeoutMs: 20_000, everyMs: 1_000 }
+  );
+  check(
+    '…and the retries it was granted cost the call nothing',
+    Boolean(survivedRetries),
+    survivedRetries ? `${survivedRetries.videoFrames} frames · ${survivedRetries.kB} kB` : JSON.stringify(await pcStats(pageA))
+  );
 
   section('a mute is a flag on a track, not a stopped device');
   await pageA.getByRole('button', { name: 'Mute microphone' }).click();
@@ -476,6 +651,7 @@ try {
 
   section('a third tab, capacity as a person meets it');
   const pageC = await context.newPage();
+  watchResponses(pageC, 'third tab');
   pageC.on('console', (message) => {
     if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) classify('late console.error', message.text());
   });
@@ -573,6 +749,7 @@ try {
     });
   });
   const pageD = await ctxDenied.newPage();
+  watchResponses(pageD, 'no-devices');
   const deniedErrors = [];
   pageD.on('pageerror', (error) => deniedErrors.push(error.message));
 
@@ -628,6 +805,8 @@ try {
   });
   const pageE = await ctxBrokenRtc.newPage();
   const pageF = await ctxBrokenRtc.newPage();
+  watchResponses(pageE, 'no-rtc-host');
+  watchResponses(pageF, 'no-rtc-guest');
   const brokenErrors = [];
   for (const [name, page] of [['no-rtc-host', pageE], ['no-rtc-guest', pageF]]) {
     page.on('pageerror', (error) => brokenErrors.push(`${name}: ${error.message}`));
@@ -664,14 +843,316 @@ try {
   const eAfterF = await until(
     'the remaining participant returning to waiting alone',
     async () => ((await bodyLines(pageE)).includes('You are the only one here') ? await bodyLines(pageE) : null),
-    { timeoutMs: 15_000 }
+    // Longer than the room's own re-read period (20 s, from `heartbeatIntervalMs`): the
+    // goodbye should be instant, and the roster refresh is the fallback when it is lost.
+    { timeoutMs: 26_000 }
   );
   check('…and the roster still decides when a call is over, connections or not', Boolean(eAfterF) && eAfterF.includes('1 PERSON'), eAfterF?.match(/\d PEOPLE?.{0,60}/i)?.[0]?.replace(/\s+/g, ' '));
 
+  /* Signing out is the other way out of a room, and the one that goes through
+   * unmount: with a peer whose connection was never built, tearing the tree down
+   * used to throw on a handle that does not exist — the participant is already gone,
+   * so nothing reports it but a console error. */
+  const errorsBeforeSignOut = brokenErrors.length;
+  await pageE.getByRole('button', { name: 'Sign out' }).click();
+  const signedOut = await until(
+    'the room closing its connections while a failed peer is still in the mesh',
+    async () => ((await pageE.url()).includes('/login') || (await pageE.url()).endsWith('/') ? true : null),
+    { timeoutMs: 15_000 }
+  );
+  check('…signing out of a broken call does not throw on the way out', Boolean(signedOut) && brokenErrors.length === errorsBeforeSignOut, `errors after teardown: ${brokenErrors.slice(errorsBeforeSignOut).join(' | ') || 'none'} · ${pageE.url()}`);
+
   await ctxBrokenRtc.close();
+
+  /* ---- a browser with no WebRTC in it at all -------------------------------- */
+  /* An enterprise policy or a hardened Firefox removes `RTCPeerConnection` outright.
+   * Nothing can be built there, and the app must say so in words a participant can act
+   * on — while still seating them, because a meeting is not a capability. */
+  const noRtcMeeting = await api('/api/meetings', { method: 'POST', token: host.token, body: { title: 'A browser with no WebRTC' } });
+  const noRtcCode = noRtcMeeting.data?.code;
+  const ctxNoRtc = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } });
+  await ctxNoRtc.addInitScript(installMediaSpy);
+  await ctxNoRtc.addInitScript(() => {
+    delete globalThis.RTCPeerConnection;
+    delete globalThis.webkitRTCPeerConnection;
+  });
+  const pageL = await ctxNoRtc.newPage();
+  watchResponses(pageL, 'no-webrtc');
+  const noRtcErrors = [];
+  pageL.on('pageerror', (error) => noRtcErrors.push(error.message));
+  await signIn(pageL, late);
+  await joinFromLobby(pageL, noRtcCode, 'La None');
+  const noRtcBody = await bodyLines(pageL);
+  check('a browser with no RTCPeerConnection is told so, in the room', noRtcBody.includes('This browser cannot open a call'), noRtcBody.slice(0, 130));
+  check('…and the message points at a browser that can', /current Chrome|Firefox/.test(noRtcBody), noRtcBody.match(/This browser cannot open a call[^]*?Safari/i)?.[0]?.replace(/\s+/g, ' ').slice(0, 150) ?? 'no such sentence');
+  check('…they are seated all the same', noRtcBody.includes('1 PERSON'), 'the seat is membership, not a capability');
+  check('…nothing was half-tried', (await pageL.evaluate(() => globalThis.__pcs.made)) === 0, 'no constructor was reached');
+  check('…and no engine detail leaked into the copy', !/is not a constructor|undefined|TypeError/i.test(noRtcBody), noRtcBody.match(/(is not a constructor|TypeError)[^ ]*/i)?.[0] ?? 'plain words only');
+  await pageL.getByRole('button', { name: 'Leave call' }).click();
+  check(
+    '…and they can still leave, call or no call',
+    await until(
+      'the no-WebRTC participant leaving',
+      async () => ((await bodyLines(pageL)).includes('You left the call') ? true : null),
+      { timeoutMs: 15_000 }
+    ) === true,
+    'leaving works when there was nothing to disconnect'
+  );
+  for (const line of noRtcErrors) classify('no-webrtc', line);
+  await ctxNoRtc.close();
 
   /* Nothing is hidden by the local lists: both go through the same classifier that
    * decides the run's final verdict. */
+  // ---- the call at the widths it is actually used at --------------------------*/
+  /* Sizes and silences, on a call of their own: resizing the tabs above would have the
+   * other sections measuring a layout they never asked about. Every number here is read
+   * off the rendered page — scroll width, where the bar ended up, what sits under a tap
+   * — because a class name cannot fail. */
+  const wideMeeting = await api('/api/meetings', { method: 'POST', token: host.token, body: { title: 'Sizes and silences' } });
+  const wideCode = wideMeeting.data?.code;
+  const tall = await account('tall', 'Ty Tall');
+  check('a meeting exists for the layout and stale-seat checks', Boolean(wideCode), wideCode ?? wideMeeting.code);
+
+  const ctxWide = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } });
+  await ctxWide.addInitScript(installMediaSpy);
+  const pageG = await ctxWide.newPage();
+  const pageH = await ctxWide.newPage();
+  watchResponses(pageG, 'wide-host');
+  watchResponses(pageH, 'wide-guest');
+  const wideErrors = [];
+  for (const [name, page] of [['wide-host', pageG], ['wide-guest', pageH]]) {
+    page.on('pageerror', (error) => wideErrors.push(`${name}: ${error.message}`));
+  }
+
+  await signIn(pageG, host);
+  await joinFromLobby(pageG, wideCode, 'Wy Wide');
+  await ctxWide.clearCookies();
+  await signIn(pageH, tall);
+  await joinFromLobby(pageH, wideCode, 'Ty Tall');
+  const measured = await until(
+    'the layout pair is connected before anything is measured',
+    async () => {
+      const stats = await pcStats(pageG);
+      return stats.connected === 1 && stats.videoFrames > 0 ? stats : null;
+    },
+    { timeoutMs: 40_000, everyMs: 1_000 }
+  );
+  check(
+    'both tiles are up to be measured',
+    Boolean(measured),
+    measured
+      ? `${measured.connected} connected · ${measured.kB} kB`
+      : `host ${JSON.stringify(await pcStats(pageG))} tracks=${await trackStates(pageG)} · ` +
+        `guest ${JSON.stringify(await pcStats(pageH))} tracks=${await trackStates(pageH)} · ` +
+        (await bodyLines(pageG)).slice(0, 200)
+  );
+
+  for (const width of [1440, 1024, 900, 768, 640, 390, 360, 320]) {
+    await pageG.setViewportSize({ width, height: 850 });
+    await pageH.setViewportSize({ width, height: 850 });
+    await pageG.waitForTimeout(900);
+    const here = await layoutFacts(pageG);
+    const there = await layoutFacts(pageH);
+    check(
+      `at ${width}px neither side overflows and the bar stays inside`,
+      here.overflowing <= 0 && there.overflowing <= 0 && here.barInside === true && there.barInside === true,
+      `host ${here.scrollWidth}/${here.innerWidth} rows=${here.barRows} · guest ${there.scrollWidth}/${there.innerWidth} rows=${there.barRows}`
+    );
+  }
+
+  // Below the fold is not the same as unreachable: what has to be true at 320px is that
+  // the bar can be brought into view, sits inside the viewport horizontally once it is
+  // there, and that a tap in the middle of Leave lands on Leave.
+  await pageG.getByRole('group', { name: 'Call controls' }).scrollIntoViewIfNeeded();
+  await pageG.waitForTimeout(250);
+  const narrow = await pageG.evaluate(() => {
+    const doc = globalThis.document;
+    const box = (el) => el?.getBoundingClientRect() ?? null;
+    const reachable = (el) => {
+      const b = box(el);
+      return (
+        Boolean(b) &&
+        b.width > 0 &&
+        b.height > 0 &&
+        b.right <= globalThis.innerWidth + 1 &&
+        b.left >= -1 &&
+        b.bottom <= globalThis.innerHeight + 1 &&
+        b.top >= -1
+      );
+    };
+    const bar = doc.querySelector('[role="group"][aria-label="Call controls"]');
+    const buttons = [...(bar?.querySelectorAll('button') ?? [])];
+    const leave = buttons.find((b) => b.textContent.trim().includes('Leave'));
+    const hit = box(leave);
+    const under = hit ? doc.elementFromPoint(hit.left + hit.width / 2, hit.top + hit.height / 2) : null;
+    return {
+      innerWidth: globalThis.innerWidth,
+      barButtons: buttons.length,
+      allReachable: buttons.length >= 4 && buttons.every(reachable),
+      underLeave: under?.closest?.('button')?.textContent.trim() ?? '(nothing)',
+      tilesVisible: [...doc.querySelectorAll('video')].filter((v) => reachable(v)).length,
+    };
+  });
+  check(
+    '…and at the narrowest width the bar scrolls into view and Leave is what a tap hits',
+    narrow.allReachable && /Leave call/.test(narrow.underLeave) && narrow.barButtons >= 4,
+    JSON.stringify(narrow)
+  );
+
+  /* Then the thing a tile can only learn from the server: a participant who left
+   * without saying so. Both channels a departure travels by are silenced first — the
+   * keepalive request and the `bye` — so the only way this resolves is by asking,
+   * which is what the upkeep tick now does. */
+  await pageH.evaluate(() => {
+    globalThis.fetch = () => new Promise(() => {});
+    globalThis.BroadcastChannel.prototype.postMessage = () => {};
+  });
+  await pageH.close();
+  const aged = await dbFact(
+    `const r = await p.meetingParticipant.updateMany({
+       where: { meeting: { code: args.code }, user: { email: args.email }, leftAt: null },
+       data: { updatedAt: new Date(Date.now() - 3600000) } });
+     return { changed: r.count };`,
+    { code: wideCode, email: tall.email }
+  );
+  check('…her seat is recorded as having stopped beating', aged?.changed === 1, JSON.stringify(aged));
+  const cleared = await until(
+    'the silent departure clears both the tile and the connection',
+    async () => {
+      const readout = await callReadout(pageG);
+      return readout && readout.peers === 0 ? readout : null;
+    },
+    { timeoutMs: 40_000, everyMs: 1_500 }
+  );
+  check('a peer who never said goodbye stops being a peer', Boolean(cleared), cleared?.raw ?? 'still holding a connection to somebody the roster no longer lists');
+  const afterSilence = await bodyLines(pageG);
+  check('…the room says it is alone again, from the roster', afterSilence.includes('You are the only one here') && afterSilence.includes('1 PERSON'), afterSilence.slice(0, 120));
+  check('…with no frozen tile left in the document', (await pageG.locator('video[aria-label^="Video from"]').count()) === 0, 'no orphan tile, no orphan stream');
+  const widePcs = await pageG.evaluate(() => ({ made: globalThis.__pcs.made, open: globalThis.__pcs.open() }));
+  check('…and the connection to her is closed, not left ringing', widePcs.open === 0, JSON.stringify(widePcs));
+
+  await ctxWide.close();
+
+  /* ---- a prompt answered after the call is over ----------------------------- */
+  /* `stop()` releases the devices, but a prompt can be answered *after* somebody has
+   * left. Adopting that late stream leaves a camera running for a call that is over,
+   * which is the one media failure a participant cannot see. */
+  const holdMeeting = await api('/api/meetings', { method: 'POST', token: host.token, body: { title: 'A prompt answered too late' } });
+  const holdCode = holdMeeting.data?.code;
+  const holder = await account('holder', 'Hy Hold');
+  const ctxHold = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } });
+  await ctxHold.addInitScript(installMediaSpy);
+  await ctxHold.addInitScript(() => {
+    globalThis.__held = [];
+    const real = globalThis.navigator.mediaDevices.getUserMedia.bind(globalThis.navigator.mediaDevices);
+    globalThis.navigator.mediaDevices.getUserMedia = (constraints) =>
+      new Promise((resolve, reject) => globalThis.__held.push({ resolve, reject, constraints }));
+    globalThis.__releaseHeld = () => {
+      const open = globalThis.__held.splice(0, globalThis.__held.length);
+      open.forEach(({ resolve, reject, constraints }) => real(constraints).then(resolve, reject));
+      return open.length;
+    };
+  });
+  const pageI = await ctxHold.newPage();
+  watchResponses(pageI, 'late prompt');
+  const holdErrors = [];
+  pageI.on('pageerror', (error) => holdErrors.push(error.message));
+
+  await signIn(pageI, holder);
+  await pageI.goto(`${ORIGIN}/meet/${holdCode}`, { waitUntil: 'domcontentloaded' });
+  await pageI.locator('input[name="displayName"]').fill('Hy Hold');
+  await pageI.getByRole('button', { name: 'Skip the device check' }).click();
+  const seated = await until(
+    'the skipped check reaches a room with no devices',
+    async () => ((await pageI.getByRole('button', { name: 'Leave call' }).count()) === 1 ? await bodyLines(pageI) : null),
+    { timeoutMs: 20_000 }
+  );
+  check('…a room joined without touching a device', Boolean(seated), seated?.slice(0, 90) ?? (await bodyLines(pageI)).slice(0, 90));
+  check('…and nothing was acquired while it waited', (await streamFacts(pageI)).acquired === 0, JSON.stringify(await streamFacts(pageI)));
+
+  await pageI.getByRole('button', { name: 'Unmute microphone' }).click();
+  const heldOpen = await until(
+    'the room holding a device request open',
+    async () => ((await pageI.evaluate(() => globalThis.__held.length)) > 0 ? true : null),
+    { timeoutMs: 8_000 }
+  );
+  check('a prompt is open when leaving starts', Boolean(heldOpen), `held: ${await pageI.evaluate(() => globalThis.__held.length)}`);
+  await pageI.getByRole('button', { name: 'Leave call' }).click();
+  const farewell = await until(
+    'the farewell screen, prompt still unanswered',
+    async () => ((await bodyLines(pageI)).includes('You left the call') ? true : null),
+    { timeoutMs: 12_000 }
+  );
+  check('they left while the prompt was still open', Boolean(farewell), 'the answer comes after the leaving');
+  const releasedLate = await pageI.evaluate(() => globalThis.__releaseHeld());
+  check('…now the prompt is answered', releasedLate >= 1, `${releasedLate} prompt(s) granted after leaving`);
+  // The spy only counts a stream once the promise resolves, so wait for the grant to
+  // arrive before declaring anything about it: asserting immediately would be a test
+  // that passes because it looked too early.
+  const afterLate = await until(
+    'the late grant reaching the page',
+    async () => {
+      const facts = await streamFacts(pageI);
+      return facts.acquired >= 1 ? facts : null;
+    },
+    { timeoutMs: 8_000 }
+  );
+  check('a device handed over after leaving is stopped, not adopted', Boolean(afterLate) && afterLate.live === 0, JSON.stringify(afterLate ?? { note: 'never granted' }));
+  check('…and nothing was left unhandled on the page', realErrors(holdErrors).length === 0, realErrors(holdErrors)[0] ?? 'clean');
+  for (const line of await pageI.evaluate(() => globalThis.__flowProblems)) classify('late prompt', line);
+  await ctxHold.close();
+
+  for (const line of wideErrors) classify('sizes and silences', line);
+
+  /* ---- an answer that never arrives ----------------------------------------- */
+  /* The server may have taken a seat for a join whose response was lost. A refusal
+   * needs nothing given back; an unknown does, or a 1:1 meeting is closed to everybody
+   * for the length of the liveness window by a page that is not in it. The route below
+   * lets the request reach the API and then hands the browser a 502, so a seat really
+   * is held at the moment the client has to decide what to do about it. */
+  const lostMeeting = await api('/api/meetings', { method: 'POST', token: host.token, body: { title: 'An answer that never arrives' } });
+  const lostCode = lostMeeting.data?.code;
+  const loser = await account('loser', 'Lo Lost');
+  const ctxLost = await browser.newContext({ permissions: ['camera', 'microphone'], viewport: { width: 1280, height: 900 } });
+  await ctxLost.addInitScript(installMediaSpy);
+  let joinTouched = 0;
+  await ctxLost.route('**/api/meetings/*/join', async (route) => {
+    joinTouched += 1;
+    await route.fetch().catch(() => {});
+    await route.fulfill({
+      status: 502,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: false, message: 'Bad gateway', error: { code: 'BAD_GATEWAY', message: 'The gateway lost the response' } }),
+    });
+  });
+  const pageJ = await ctxLost.newPage();
+  watchResponses(pageJ, 'lost response');
+  const lostErrors = [];
+  pageJ.on('pageerror', (error) => lostErrors.push(error.message));
+
+  await signIn(pageJ, loser);
+  await pageJ.goto(`${ORIGIN}/meet/${lostCode}`, { waitUntil: 'domcontentloaded' });
+  await pageJ.locator('input[name="displayName"]').fill('Lo Lost');
+  await pageJ.locator('form button[type="submit"]').click();
+  const told = await until(
+    'the room saying the meeting could not be opened',
+    async () => ((await bodyLines(pageJ)).includes('The meeting could not be opened') ? await bodyLines(pageJ) : null),
+    { timeoutMs: 15_000 }
+  );
+  check('an unanswered join is reported as what it is', Boolean(told), told?.slice(0, 120) ?? (await bodyLines(pageJ)).slice(0, 120));
+  check('…and the join was really attempted', joinTouched === 1, `${joinTouched} request(s) through the dropping route`);
+  const seatAfterLoss = await dbFact(
+    `const row = await p.meetingParticipant.findFirst({ where: { meeting: { code: args.code }, user: { email: args.email } }, select: { leftAt: true, joinedAt: true } });
+     return row ? { taken: Boolean(row.joinedAt), held: row.leftAt ? 'no' : 'yes' } : { taken: false, held: 'never' };`,
+    { code: lostCode, email: loser.email }
+  );
+  check('…a seat that may have been taken is given back', seatAfterLoss?.taken === true && seatAfterLoss?.held === 'no', JSON.stringify(seatAfterLoss));
+  const lostState = await api(`/api/meetings/${lostCode}`, { token: host.token });
+  check('…so the meeting is not left occupied by a page that is not in it', lostState.data?.status === 'ENDED', `status=${lostState.data?.status}`);
+  check('…and it did not end in an uncaught error', realErrors(lostErrors).length === 0, realErrors(lostErrors)[0] ?? 'clean');
+  for (const line of await pageJ.evaluate(() => globalThis.__flowProblems)) classify('lost response', line);
+  await ctxLost.close();
+
   for (const line of deniedErrors) classify('no-devices', line);
   for (const line of brokenErrors) classify('no-rtc', line);
 
@@ -685,6 +1166,18 @@ try {
     for (const line of await page.evaluate(() => globalThis.__flowProblems)) classify(`${name} in-page`, line);
   }
   check('no page ever held two live streams at once', perPage.host.live <= 1 && perPage.guest.live <= 1, JSON.stringify(perPage));
+
+  /* The teardown invariant, measured on the objects themselves: every call this page
+   * made is over. Vacuous only if no connection was ever built, hence `made >= 1`. */
+  for (const [name, page] of [
+    ['host', pageA],
+    ['guest', pageB],
+  ]) {
+    const pcs = await page.evaluate(() => ({ made: globalThis.__pcs.made, open: globalThis.__pcs.open() }));
+    // `made` is per-document, so a reload resets it; the assertion is about what is
+    // still open, which a reload cannot fake into being zero.
+    check(`${name}: every peer connection this page built is closed after leaving`, pcs.open === 0, JSON.stringify(pcs));
+  }
 } catch (error) {
   // Always a FAIL: a thrown error is the run not completing, whatever else passed.
   check('the run completed without throwing', false, `${error?.message?.split('\n')[0]} @ ${String(error?.stack).split('\n').slice(1, 3).join(' ← ').trim()}`);
@@ -737,7 +1230,9 @@ const stamp = ${JSON.stringify(String(STAMP))};
   const clean = /"leftoverAccounts":0,"leftoverMeetings":0,"leftoverSeats":0/.test(summary.replace(/\s/g, ''));
   if (summary) check('this run left no accounts, meetings or seats behind', clean, summary);
 
-  console.log(`\nruntime problems: ${problems.length ? problems.slice(0, 4).join(' | ') : 'none'}`);
+  console.log(
+    `\nruntime problems: ${problems.length ? problems.slice(0, 4).join(' | ') : 'none'}${throttled.auth ? ` (plus ${throttled.auth}× 429 from the dev credential limiter — restart the API to reset that window)` : ''}`
+  );
   if (environment.length > 0) {
     console.log(`      (excluded as dev-environment noise, not app faults: ${environment.length}× ${environment[0]})`);
   }

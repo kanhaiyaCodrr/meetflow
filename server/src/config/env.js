@@ -110,17 +110,74 @@ if (!raw.JWT_SECRET) {
   generatedDevSecret = crypto.randomBytes(32).toString('hex');
 }
 
-function parseIceServers(value) {
-  if (!value) {
-    return [{ urls: ['stun:stun.l.google.com:19302'] }];
+const ICE_FALLBACK = [{ urls: ['stun:stun.l.google.com:19302'] }];
+const ICE_URL_SCHEME = /^(?:stuns?|turns?):\S+$/i;
+
+/**
+ * Why one entry cannot be used, or `null` when it can.
+ *
+ * `RTCIceServer` has exactly one required key — `urls` — and a browser rejects the
+ * whole configuration inside its constructor, which is why an unusable entry has to be
+ * named here rather than delivered: `iceServers` is operator data, and every participant
+ * in the meeting would otherwise be told their own browser failed. The reason strings are
+ * written to be actionable, and only the entry's *index* is ever printed — these objects
+ * carry TURN credentials, and printing one would copy the credential into the log file.
+ */
+function describeIceEntry(entry) {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    return 'each entry must be an object like { "urls": "stun:…" }';
   }
+  if (entry.url !== undefined && entry.urls === undefined) {
+    return 'the key is `urls`, not `url`';
+  }
+  if (entry.urls === undefined) return 'no `urls` key';
+
+  const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+  if (urls.length === 0) return '`urls` is empty';
+  if (urls.some((url) => typeof url !== 'string' || url.trim() === '')) return 'every URL must be a non-empty string';
+  if (urls.some((url) => !ICE_URL_SCHEME.test(url.trim()))) {
+    return 'URLs must start with stun:, stuns:, turn: or turns:';
+  }
+  if (entry.username !== undefined && typeof entry.username !== 'string') return '`username` must be a string';
+  if (entry.credential !== undefined && typeof entry.credential !== 'string') return '`credential` must be a string';
+
+  return null;
+}
+
+/**
+ * The list handed to every `RTCPeerConnection`, checked at boot. Unusable entries are
+ * dropped and named; if nothing survives, the documented STUN default is used rather
+ * than `null`, because a silently empty configuration is a call that fails on the far
+ * side of the world and looks fine locally.
+ */
+function parseIceServers(value) {
+  if (!value) return [...ICE_FALLBACK];
+
+  let servers;
   try {
-    const servers = JSON.parse(value);
-    return Array.isArray(servers) && servers.length > 0 ? servers : null;
+    servers = JSON.parse(value);
   } catch {
     console.error('[config] WEBRTC_ICE_SERVERS is not valid JSON — falling back to STUN only');
-    return [{ urls: ['stun:stun.l.google.com:19302'] }];
+    return [...ICE_FALLBACK];
   }
+
+  if (!Array.isArray(servers) || servers.length === 0) {
+    console.error('[config] WEBRTC_ICE_SERVERS must be a non-empty JSON array of { "urls": … } objects — falling back to STUN only');
+    return [...ICE_FALLBACK];
+  }
+
+  const usable = servers.filter((entry, index) => {
+    const reason = describeIceEntry(entry);
+    if (reason) console.error(`[config] WEBRTC_ICE_SERVERS[${index}] ignored: ${reason}`);
+    return !reason;
+  });
+
+  if (usable.length === 0) {
+    console.error('[config] WEBRTC_ICE_SERVERS named no usable server — falling back to STUN only');
+    return [...ICE_FALLBACK];
+  }
+
+  return usable;
 }
 
 const config = Object.freeze({
@@ -207,4 +264,4 @@ function describeDatabase(url) {
   }
 }
 
-module.exports = { config, describeDatabase, rootDir, fs };
+module.exports = { config, describeDatabase, describeIceEntry, parseIceServers, rootDir, fs };

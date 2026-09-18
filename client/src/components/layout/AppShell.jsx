@@ -37,6 +37,15 @@ function Header() {
 
   return (
     <header className="sticky top-0 z-30 border-b border-border-subtle bg-canvas/85 backdrop-blur-md">
+      /*
+       * `min-w-0` on the row and on the right-hand cluster is what lets the name
+       * truncate instead of pushing the header wider than the viewport, and the two
+       * clusters below appear at `lg` rather than `sm` because measured on a 768px
+       * screen the logo, three nav links, the connection pill, the avatar and a
+       * labelled button needed 815px: the header was the one thing on the room page
+       * that overflowed. In between, the second row further down already carries the
+       * links, which is what it does on a phone.
+       */
       <div className="mx-auto flex h-16 w-full max-w-6xl items-center gap-4 px-4 sm:px-6 lg:px-8">
         <NavLink to="/" className="flex items-center gap-2.5 rounded-md" aria-label="MeetFlow home">
           <span className="grid h-9 w-9 place-items-center rounded-lg bg-accent-soft text-accent ring-1 ring-accent/30">
@@ -47,7 +56,7 @@ function Header() {
           </span>
         </NavLink>
 
-        <nav aria-label="Primary" className="ml-4 hidden items-center gap-1 sm:flex">
+        <nav aria-label="Primary" className="ml-4 hidden min-w-0 items-center gap-1 lg:flex">
           {[...NAV, ...(authed ? [{ to: '/dashboard', label: 'Dashboard' }] : [])].map((item) => (
             <NavLink
               key={item.to}
@@ -65,14 +74,14 @@ function Header() {
           ))}
         </nav>
 
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex min-w-0 items-center gap-2">
           {IS_DEV ? <ConnectionBadge status={status} isStale={isStale} /> : null}
           {authed ? <AccountChip name={user?.name} /> : <SignInLinks />}
         </div>
       </div>
 
       {/* Mobile nav: a second row beats a hamburger for two links. */}
-      <nav aria-label="Primary mobile" className="flex gap-1 border-t border-border-subtle px-3 py-2 sm:hidden">
+      <nav aria-label="Primary mobile" className="flex gap-1 border-t border-border-subtle px-3 py-2 lg:hidden">
         {NAV.map((item) => (
           <NavLink
             key={item.to}
@@ -117,7 +126,7 @@ function AccountChip({ name }) {
       <Link
         to="/dashboard"
         title={name ?? 'Your account'}
-        className="hidden items-center gap-2 rounded-full border border-border-subtle bg-surface py-1 pl-1 pr-3 text-xs font-medium text-ink transition-colors hover:border-border-strong sm:flex"
+        className="hidden items-center gap-2 rounded-full border border-border-subtle bg-surface py-1 pl-1 pr-3 text-xs font-medium text-ink transition-colors hover:border-border-strong lg:flex"
       >
         <span className="grid h-6 w-6 place-items-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent">
           {initialsFromName(name)}
@@ -125,7 +134,7 @@ function AccountChip({ name }) {
         <span className="max-w-[10ch] truncate">{name}</span>
       </Link>
       <Button variant="ghost" size="sm" icon="logout" onClick={handleSignOut} loading={busy} aria-label="Sign out">
-        <span className="hidden sm:inline">Sign out</span>
+        <span className="hidden lg:inline">Sign out</span>
       </Button>
     </div>
   );
@@ -137,7 +146,7 @@ function SignInLinks() {
       <Button as={Link} to="/login" variant="ghost" size="sm">
         Sign in
       </Button>
-      <Button as={Link} to="/register" variant="secondary" size="sm" className="hidden sm:inline-flex">
+      <Button as={Link} to="/register" variant="secondary" size="sm" className="hidden lg:inline-flex">
         Create account
       </Button>
     </>
@@ -159,7 +168,7 @@ function ConnectionBadge({ status, isStale }) {
       className="inline-flex items-center gap-2 rounded-full border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium"
     >
       <span className={cn('h-2 w-2 rounded-full', view.dot, status === 'checking' && 'animate-pulse')} />
-      <span className={view.tone}>{view.label}</span>
+      <span className={cn(view.tone, 'hidden lg:inline')}>{view.label}</span>
     </span>
   );
 }

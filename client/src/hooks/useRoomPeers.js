@@ -239,10 +239,18 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
         restarted += 1;
         continue;
       }
-      if (entry.handle.restartIce()) restarted += 1;
+      if (entry.handle.restartIce()) {
+        restarted += 1;
+        continue;
+      }
+      // Refused, and the participant pressed the button for nothing. Say so on the
+      // tile: the alternative is a connection that looks like it is still trying.
+      patch(entry.id, {
+        note: 'This connection has used its retries. Leaving and joining again is the way to start a fresh one.',
+      });
     }
     return restarted;
-  }, [ensurePeer]);
+  }, [ensurePeer, patch]);
 
   const sayGoodbyeAll = useCallback(() => {
     handlesRef.current.forEach((entry) => entry.handle?.sayGoodbye());
@@ -286,7 +294,10 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
 
     return () => {
       mountedRef.current = false;
-      handles.forEach((entry) => entry.handle.close());
+      // `?.` is not decoration: an entry whose connection could not be built has no
+      // handle at all, and a throw here happens while React is tearing the room down
+      // — which is exactly the moment a participant is leaving.
+      handles.forEach((entry) => entry.handle?.close());
       handles.clear();
     };
   }, []);

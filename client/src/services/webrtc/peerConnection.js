@@ -27,6 +27,13 @@
  */
 
 const ICE_RESTART_LIMIT = 2;
+/**
+ * How many times *the participant* may ask for a restart. Separate from the automatic
+ * allowance on purpose: a button press is a person choosing to try, while an unattended
+ * `failed` → restart → `failed` cycle has to stop by itself. Both stop; neither hands
+ * the other a fresh budget, which is what keeps a stalled call from restarting forever.
+ */
+const MANUAL_RESTART_LIMIT = 5;
 
 /** Whether this browser can do any of this at all. Checked once, by the room. */
 export function supportsWebRTC() {
@@ -104,6 +111,7 @@ export function createPeer({
   let ignoreOffer = false;
   let closed = false;
   let restartsUsed = 0;
+  let manualRestartsUsed = 0;
 
   const emit = () => {
     onStateChange?.({
@@ -274,7 +282,8 @@ export function createPeer({
 
     restartIce() {
       if (closed) return false;
-      restartsUsed = 0;
+      if (manualRestartsUsed >= MANUAL_RESTART_LIMIT) return false;
+      manualRestartsUsed += 1;
       connection.restartIce();
       return true;
     },
@@ -331,6 +340,8 @@ export function createPeer({
       gathering: connection.iceGatheringState,
       polite,
       restartsUsed,
+      manualRestartsUsed,
+      manualRestartLimit: MANUAL_RESTART_LIMIT,
     }),
 
     get closed() {

@@ -40,7 +40,7 @@ function registerSocketHandlers(io) {
     feature.register(io);
   }
   if (features.length === 0) {
-    logger.debug('No realtime feature handlers registered yet (expected until Phase 6)');
+    logger.debug('No realtime feature handlers registered yet (expected until Phase 7)');
   }
 }
 

@@ -5,7 +5,7 @@
  *
  * This file owns *transport* concerns only: attaching to the HTTP server, CORS,
  * heartbeat tuning, per-socket hygiene and dispatching to feature handlers.
- * Meeting signalling logic lives in ./registry.js (and, from Phase 6/7, in the
+ * Meeting signalling logic lives in ./registry.js (and, from Phase 7, in the
  * room/meeting handlers it registers) so that the realtime layer never mixes
  * with the REST layer.
  */
