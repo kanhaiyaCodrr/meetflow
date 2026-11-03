@@ -202,6 +202,28 @@ export function createPeer({
       // gathering new candidates on the same peer connection. Trying it twice and
       // then giving up is what keeps a flaky link from restarting forever.
       connection.restartIce();
+      onStateChange?.({ 
+        connection: connection.connectionState, 
+        ice: connection.iceConnectionState,
+        note: 'Attempting ICE restart due to connection failure' 
+      });
+    } else if (connection.connectionState === 'failed' && !closed) {
+      // All restart attempts exhausted
+      onStateChange?.({ 
+        connection: connection.connectionState, 
+        ice: connection.iceConnectionState,
+        note: 'Connection failed - all ICE restart attempts exhausted. Check network connectivity and TURN server configuration.' 
+      });
+    }
+  });
+
+  listen('iceconnectionstatechange', () => {
+    if (connection.iceConnectionState === 'failed' && !closed) {
+      onStateChange?.({ 
+        connection: connection.connectionState, 
+        ice: connection.iceConnectionState,
+        note: 'ICE connection failed. This may indicate network issues or missing TURN server configuration.' 
+      });
     }
   });
 
@@ -238,6 +260,7 @@ export function createPeer({
     peerId,
     /** The stream the tile renders: every track the peer has sent, live. */
     remoteStream,
+    getStats: () => connection.getStats(),
 
     /** Feed one signal from the transport. Unknown types are ignored, not thrown. */
     async handleSignal(message) {
@@ -318,6 +341,7 @@ export function createPeer({
         packetsLost: 0,
         jitterSeconds: 0,
         rttMs: null,
+        audioLevel: 0,
         available: { inboundAudio: false, inboundVideo: false },
       };
 
@@ -332,6 +356,9 @@ export function createPeer({
           } else {
             summary.audioBytes = entry.bytesReceived ?? 0;
             summary.available.inboundAudio = true;
+            if (typeof entry.audioLevel === 'number') {
+              summary.audioLevel = Math.max(summary.audioLevel, entry.audioLevel);
+            }
           }
           summary.packetsLost = entry.packetsLost ?? summary.packetsLost;
           summary.jitterSeconds = entry.jitter ?? summary.jitterSeconds;
@@ -361,8 +388,25 @@ export function createPeer({
       return closed;
     },
 
+    /** Replaces the outbound video track (e.g. for screen sharing) without renegotiating. */
+    replaceVideoTrack: async (newTrack) => {
+      if (closed) return false;
+      const senders = connection.getSenders?.() ?? [];
+      const videoSender = senders.find((s) => s.track?.kind === 'video' || (!s.track && s.dtlsTransport));
+      if (videoSender) {
+        await videoSender.replaceTrack(newTrack);
+        return true;
+      }
+      if (newTrack) {
+        connection.addTrack(newTrack, localStream || new MediaStream([newTrack]));
+        return true;
+      }
+      return false;
+    },
+
     /** Detach, then close. Safe to call twice (unmount and pagehide can race). */
     close: (reason = 'local-hangup') => {
+
       if (closed) return;
       closed = true;
       detach.forEach((off) => off());

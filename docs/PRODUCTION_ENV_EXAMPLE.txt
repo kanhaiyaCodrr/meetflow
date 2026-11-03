@@ -1,0 +1,45 @@
+# Production Environment Configuration Example
+# Copy this to server/.env and fill in the values for production deployment
+
+# Environment
+NODE_ENV=production
+PORT=4000
+LOG_LEVEL=info
+
+# Database - Use a production-grade MySQL instance
+DATABASE_URL=mysql://username:password@production-db-host:3306/meetflow_prod
+
+# Client URL - The frontend application URL (comma-separated for multiple origins)
+CLIENT_URL=https://meetflow.yourdomain.com
+
+# Authentication - REQUIRED in production
+# Generate with: openssl rand -hex 32
+JWT_SECRET=your-32-character-or-longer-secret-here
+JWT_EXPIRES_IN=15m
+JWT_REFRESH_EXPIRES_IN=7d
+BCRYPT_SALT_ROUNDS=12
+
+# WebRTC ICE Servers - Add TURN servers for production
+# STUN only works for direct connections; TURN is needed for NAT traversal
+WEBRTC_ICE_SERVERS=[{"urls":["stun:stun.l.google.com:19302","stun:global.stun.twilio.com:3478"]},{"urls":"turn:turn.yourdomain.com:3478","username":"turn-username","credential":"turn-password"}]
+
+# Meeting Settings
+MEETING_MAX_PARTICIPANTS=4
+
+# Cookie Settings
+COOKIE_NAME=meetflow.refresh
+COOKIE_PATH=/api/auth
+COOKIE_SECURE=auto  # 'auto' uses Secure when HTTPS, 'always' forces Secure, 'never' disables
+
+# Rate Limiting
+RATE_LIMIT_WINDOW_MS=900000  # 15 minutes
+RATE_LIMIT_MAX=300
+AUTH_RATE_LIMIT_MAX=10
+
+# Public App URL - Used for meeting links and QR codes
+PUBLIC_APP_URL=https://meetflow.yourdomain.com
+
+# QR Code Settings
+QR_SIZE=512
+QR_MARGIN_MODULES=4
+QR_ERROR_CORRECTION=M

@@ -10,6 +10,7 @@ import { Button, Spinner } from '../ui/Button';
 import { CopyButton } from '../ui/CopyButton';
 import { EmptyState } from '../ui/EmptyState';
 import { Icon } from '../ui/Icon';
+import { meetingService } from '../../services/meetingService';
 
 const STATUS = {
   SCHEDULED: { tone: 'neutral', label: 'Scheduled' },
@@ -19,19 +20,35 @@ const STATUS = {
 };
 
 /** The user's own meetings, straight from `GET /api/meetings`. */
-export function RecentMeetings({ meetings, isLoading, isRefreshing, isError, error, reload, onStart }) {
+export function RecentMeetings({ meetings, isLoading, isRefreshing, isError, error, reload, onStart, onDelete }) {
   const navigate = useNavigate();
-  // One open share block at a time: two QR images side by side is a scanning
-  // problem, and it keeps the list from growing tall by accident.
   const [sharing, setSharing] = useState(null);
+  const [deletingCode, setDeletingCode] = useState(null);
 
   function toggleShare(code) {
     setSharing((current) => (current === code ? null : code));
   }
 
+  const handleDelete = async (code) => {
+    if (!window.confirm('Are you sure you want to delete this meeting?')) return;
+    setDeletingCode(code);
+    try {
+      if (onDelete) {
+        await onDelete(code);
+      } else {
+        await meetingService.delete(code);
+        reload?.();
+      }
+    } catch (err) {
+      alert(err.message || 'Failed to delete meeting');
+    } finally {
+      setDeletingCode(null);
+    }
+  };
+
   return (
     <Panel
-      title="Recent meetings"
+      title="Recent meetings (Last 24h)"
       icon="refresh"
       actions={
         <Button size="sm" variant="ghost" icon="refresh" onClick={reload} aria-label="Refresh meetings">
@@ -69,8 +86,8 @@ export function RecentMeetings({ meetings, isLoading, isRefreshing, isError, err
       ) : null}
 
       {!isLoading && !isError && meetings.length === 0 ? (
-        <EmptyState icon="video" title="No meetings yet" action={<Button size="sm" icon="sparkle" onClick={onStart}>New meeting</Button>}>
-          Start one above and its code and link will appear here.
+        <EmptyState icon="video" title="No meetings in last 24h" action={<Button size="sm" icon="sparkle" onClick={onStart}>New meeting</Button>}>
+          Meetings created in the last 24 hours appear here. Start one above!
         </EmptyState>
       ) : null}
 
@@ -78,6 +95,7 @@ export function RecentMeetings({ meetings, isLoading, isRefreshing, isError, err
         <ul className="divide-y divide-border-subtle">
           {meetings.map((meeting) => {
             const status = STATUS[meeting.status] ?? { tone: 'neutral', label: meeting.status };
+            const isDeleting = deletingCode === meeting.code;
             return (
               <li key={meeting.code} className="group flex flex-wrap items-center gap-x-4 gap-y-3 px-5 py-4 hover:bg-surface-raised/60">
                 <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
@@ -110,11 +128,19 @@ export function RecentMeetings({ meetings, isLoading, isRefreshing, isError, err
                   <Button size="sm" variant="secondary" onClick={() => navigate(meeting.path)}>
                     Open
                   </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon="trash"
+                    loading={isDeleting}
+                    onClick={() => handleDelete(meeting.code)}
+                    title="Delete meeting"
+                    aria-label="Delete meeting"
+                    className="text-danger hover:bg-danger/10 hover:text-danger"
+                  />
                 </div>
 
                 {sharing === meeting.code ? (
-                  // A div, not a nested <li>: this row is one list item, and the
-                  // share block is part of it.
                   <div className="w-full pt-1" id={`share-${meeting.code}`}>
                     <MeetingShare meeting={meeting} />
                   </div>

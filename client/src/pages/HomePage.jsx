@@ -76,8 +76,6 @@ export function HomePage() {
           </Panel>
         ))}
       </section>
-
-      {import.meta.env.DEV ? <DeveloperBoard /> : null}
     </div>
   );
 }

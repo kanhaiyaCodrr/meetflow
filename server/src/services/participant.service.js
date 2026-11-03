@@ -125,7 +125,7 @@ function roomView({ meeting, participant, roster, rejoined }) {
 async function loadRoom(tx, code) {
   const meeting = await tx.meeting.findUnique({
     where: { code },
-    select: { id: true, code: true, title: true, status: true, hostId: true, startedAt: true, endedAt: true },
+    select: { id: true, code: true, title: true, status: true, hostId: true, startedAt: true, endedAt: true, capacity: true, isLocked: true },
   });
 
   if (!meeting) {
@@ -189,11 +189,16 @@ async function joinRoom(code, user, { displayName }) {
 
           return roomView({ meeting, participant: touched, roster: toRoster(roster, touched.id), rejoined: true });
         }
+        
+        if (meeting.isLocked && meeting.hostId !== user.id) {
+          throw ApiError.forbidden('The host has locked this meeting', { code: 'MEETING_LOCKED' });
+        }
 
-        if (live.length >= ROOM_CAPACITY) {
-          throw ApiError.conflict(`This meeting is full — it holds ${ROOM_CAPACITY} people at a time`, {
+        const effectiveCapacity = meeting.capacity;
+        if (effectiveCapacity && live.length >= effectiveCapacity) {
+          throw ApiError.conflict(`This meeting is full — it holds ${effectiveCapacity} people at a time`, {
             code: 'MEETING_FULL',
-            details: { capacity: ROOM_CAPACITY, waiting: live.length },
+            details: { capacity: effectiveCapacity, waiting: live.length },
           });
         }
 
@@ -439,6 +444,23 @@ async function markSocket(participantId, socketId) {
   return updated.count;
 }
 
+/**
+ * Get participant by ID for internal use (e.g., chat service needs meeting ID).
+ */
+async function getParticipantById(participantId) {
+  const participant = await prisma.meetingParticipant.findUnique({
+    where: { id: participantId },
+    select: {
+      id: true,
+      meetingId: true,
+      userId: true,
+      displayName: true,
+      role: true,
+    },
+  });
+  return participant;
+}
+
 module.exports = {
   joinRoom,
   leaveRoom,
@@ -447,6 +469,7 @@ module.exports = {
   seatFor,
   liveSeatIds,
   markSocket,
+  getParticipantById,
   ROOM_CAPACITY,
   LIVENESS_WINDOW_MS,
   HEARTBEAT_INTERVAL_MS,

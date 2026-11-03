@@ -18,6 +18,7 @@ const { prisma } = require('../config/prisma');
 const { ApiError } = require('../utils/apiError');
 const logger = require('../utils/logger');
 const { generateMeetingCode } = require('../utils/meetingCode');
+const { normalizeMeetingCode } = require('../utils/meetingCode');
 const { renderQrDataUrl } = require('../utils/qrCode');
 const { DEFAULT_TITLE } = require('../validation/meeting.schemas');
 
@@ -38,6 +39,9 @@ const MEETING_FIELDS = Object.freeze({
   startedAt: true,
   endedAt: true,
   createdAt: true,
+  capacity: true,
+  isLocked: true,
+  permissions: true,
   host: { select: { name: true } },
 });
 
@@ -113,19 +117,48 @@ async function createMeeting(hostUserId, { title, description, scheduledAt }) {
 }
 
 /**
- * The authenticated user's meetings, newest first.
+ * Update meeting settings. Only the host can do this.
+ */
+async function updateMeetingSettings(code, hostUserId, patch) {
+  const canonical = normalizeMeetingCode(code);
+  const meeting = await prisma.meeting.findUnique({ where: { code: canonical } });
+
+  if (!meeting) {
+    throw ApiError.notFound('No meeting found with that code', { code: 'MEETING_NOT_FOUND' });
+  }
+
+  if (meeting.hostId !== hostUserId) {
+    throw ApiError.forbidden('Only the host can change meeting settings', { code: 'NOT_HOST' });
+  }
+
+  const updated = await prisma.meeting.update({
+    where: { id: meeting.id },
+    data: {
+      title: patch.title !== undefined ? patch.title : undefined,
+      capacity: patch.capacity !== undefined ? patch.capacity : undefined,
+      isLocked: patch.isLocked !== undefined ? patch.isLocked : undefined,
+      permissions: patch.permissions !== undefined ? patch.permissions : undefined,
+    },
+    select: MEETING_FIELDS,
+  });
+  
+  return withLinks(updated);
+}
+
+/**
+ * The authenticated user's meetings, newest first, from the last 24 hours.
  *
- * `where: { hostId }` is the whole authorisation model for this phase: the query
- * cannot return another user's meeting because it cannot be built to. Phase 5
- * adds joined meetings through `participants`, and that belongs to the phase
- * that actually creates participant rows.
- *
- * `take` is capped by the schema (≤50) and this is an index-backed
- * `(hostId, createdAt DESC)` scan, so a heavy account cannot slow the dashboard.
+ * `where: { hostId }` is the authorisation model. Older meetings (>24h) are
+ * automatically filtered out from history.
  */
 async function listMeetings(hostUserId, { limit }) {
+  const since24Hours = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
   const meetings = await prisma.meeting.findMany({
-    where: { hostId: hostUserId },
+    where: {
+      hostId: hostUserId,
+      createdAt: { gte: since24Hours },
+    },
     orderBy: { createdAt: 'desc' },
     take: limit,
     select: MEETING_FIELDS,
@@ -133,10 +166,29 @@ async function listMeetings(hostUserId, { limit }) {
 
   return {
     items: meetings.map(withLinks),
-    // `returned` < limit is the client's signal that there is no next page;
-    // a cursor can arrive with history in Phase 11.
     meta: { limit, returned: meetings.length },
   };
+}
+
+/**
+ * Delete a meeting and its history. Only host can delete their meeting.
+ */
+async function deleteMeeting(code, hostUserId) {
+  const canonical = normalizeMeetingCode(code);
+  const meeting = await prisma.meeting.findUnique({ where: { code: canonical } });
+
+  if (!meeting) {
+    throw ApiError.notFound('No meeting found with that code', { code: 'MEETING_NOT_FOUND' });
+  }
+
+  if (meeting.hostId !== hostUserId) {
+    throw ApiError.forbidden('Only the host can delete this meeting', { code: 'NOT_HOST' });
+  }
+
+  await prisma.meeting.delete({ where: { id: meeting.id } });
+  logger.info('Meeting deleted by host', { code: canonical, hostId: hostUserId });
+
+  return { deleted: true, code: canonical };
 }
 
 /**
@@ -211,6 +263,8 @@ module.exports = {
   listMeetings,
   findMeetingByCode,
   getMeetingShare,
+  updateMeetingSettings,
+  deleteMeeting,
   meetingUrl,
   meetingPath,
   MEETING_FIELDS,

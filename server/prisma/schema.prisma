@@ -35,7 +35,7 @@ model User {
 
   hostedMeetings    Meeting[]
   participations    MeetingParticipant[]
-  messages          Message[]
+  chatMessages      ChatMessage[]
   sessions          RefreshToken[]
 
   // No @@index([email]): the @unique above already creates the index MySQL
@@ -45,25 +45,29 @@ model User {
 
 /// A meeting room. `id` is internal; `code` is what users type/scan.
 model Meeting {
-  id          String      @id @default(uuid(7)) @db.Char(36)
+  id          String        @id @default(uuid(7)) @db.Char(36)
   /// Display code in ABC-X7K-P92 form; also embedded in the QR payload.
-  code        String      @unique @db.VarChar(16)
-  title       String      @db.VarChar(120)
-  description String?     @db.Text
+  code        String        @unique @db.VarChar(16)
+  title       String        @db.VarChar(120)
+  description String?       @db.Text
   status      MeetingStatus @default(SCHEDULED)
 
-  hostId      String      @db.Char(36)
-  host        User        @relation(fields: [hostId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  hostId String @db.Char(36)
+  host   User   @relation(fields: [hostId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
   scheduledAt DateTime?
   startedAt   DateTime?
   endedAt     DateTime?
 
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
+  capacity    Int?
+  isLocked    Boolean @default(false)
+  permissions Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   participants MeetingParticipant[]
-  messages     Message[]
+  messages     ChatMessage[]
 
   /// Dashboard ordering (recent meetings) and code lookup on join.
   @@index([hostId, createdAt(sort: Desc)])
@@ -90,6 +94,8 @@ model MeetingParticipant {
   leftAt      DateTime?
   /// Left because they closed the tab / lost connectivity, rather than Leave.
   disconnectedAbruptly Boolean @default(false)
+  /// Set by the host via the moderation API; the participant is told via socket.
+  muted        Boolean @default(false)
 
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -106,37 +112,41 @@ model MeetingParticipant {
 
 /// Meeting chat. Indexed for the "load previous messages" query:
 /// (meetingId, sentAt) gives the tail of a conversation in one range scan.
-model Message {
-  id        BigInt   @id @default(autoincrement())
-  meetingId String     @db.Char(36)
-  meeting   Meeting    @relation(fields: [meetingId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  userId    String?    @db.Char(36)
-  user      User?      @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+model ChatMessage {
+  id              BigInt   @id @default(autoincrement())
+  meetingId       String   @db.Char(36)
+  meeting         Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  senderId        String?  @map("userId") @db.Char(36)
   /// Denormalised so a history view renders without joins even if the account
   /// is later deleted.
-  senderName String    @db.VarChar(80)
+  senderName      String   @db.VarChar(80)
 
-  kind      MessageKind @default(TEXT)
-  body      String      @db.Text
-  sentAt    DateTime    @default(now())
+  kind            MessageKind @default(TEXT)
+  message         String      @map("body") @db.Text
+  createdAt       DateTime    @default(now()) @map("sentAt")
+  /// Client-generated UUID makes retries safe: a repeated send returns this row.
+  clientMessageId String?     @db.Char(36)
 
-  receipts MessageReceipt[]
+  receipts        MessageReceipt[]
+  sender          User?            @relation(fields: [senderId], references: [id])
 
-  @@index([meetingId, sentAt])
-  @@index([userId])
+  @@unique([meetingId, clientMessageId])
+  @@index([meetingId, createdAt, id])
+  @@index([senderId])
+  @@index([meetingId, createdAt])
   @@map("messages")
 }
 
 /// Per-recipient delivery state for chat (kept separate from Message so a
 /// re-joining participant can be told what they missed).
 model MessageReceipt {
-  messageId     BigInt             @map("message_id")
+  chatMessageId BigInt             @map("message_id")
   participantId String             @db.Char(36)
-  message       Message            @relation(fields: [messageId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  chatMessage   ChatMessage        @relation(fields: [chatMessageId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   participant   MeetingParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   readAt        DateTime?
 
-  @@id([messageId, participantId])
+  @@id([chatMessageId, participantId])
   @@index([participantId, readAt])
   @@map("message_receipts")
 }

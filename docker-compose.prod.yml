@@ -1,0 +1,96 @@
+version: '3.8'
+
+# Production Docker Compose configuration
+# Run with: docker compose -f docker-compose.prod.yml up -d
+#
+# Environment variables should be set in a .env file or passed via docker-compose
+# See docs/PRODUCTION_ENV_EXAMPLE.txt for required variables
+
+services:
+  db:
+    image: mysql:8.4
+    container_name: meetflow-mysql-prod
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DBA_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME:-meetflow_prod}
+      MYSQL_USER: ${DB_USER:-meetflow}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - mysql-prod-data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD', 'mysqladmin', 'ping', '-h', '127.0.0.1', '-u', 'root', '-p${DBA_PASSWORD}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - meetflow-network
+
+  backend:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: meetflow-backend-prod
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: mysql://${DB_USER:-meetflow}:${DB_PASSWORD}@db:3306/${DB_NAME:-meetflow_prod}
+      CLIENT_URL: ${CLIENT_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-15m}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      BCRYPT_SALT_ROUNDS: ${BCRYPT_SALT_ROUNDS:-12}
+      WEBRTC_ICE_SERVERS: ${WEBRTC_ICE_SERVERS}
+      MEETING_MAX_PARTICIPANTS: ${MEETING_MAX_PARTICIPANTS:-4}
+      COOKIE_NAME: ${COOKIE_NAME:-meetflow.refresh}
+      COOKIE_PATH: /api/auth
+      COOKIE_SECURE: auto
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-900000}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-300}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-10}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - '4000:4000'
+    networks:
+      - meetflow-network
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://localhost:4000/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  frontend:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${PUBLIC_APP_URL}/api
+    container_name: meetflow-frontend-prod
+    restart: unless-stopped
+    ports:
+      - '80:80'
+    networks:
+      - meetflow-network
+    depends_on:
+      - backend
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://localhost/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  mysql-prod-data:
+
+networks:
+  meetflow-network:
+    driver: bridge

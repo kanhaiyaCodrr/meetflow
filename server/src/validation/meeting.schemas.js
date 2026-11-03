@@ -120,6 +120,61 @@ const joinMeetingSchema = z
 /** `/leave` and `/beat` take no fields; `strict()` means sending any is a 400. */
 const emptyBodySchema = z.object({}).strict();
 
+const updateSettingsSchema = z
+  .object({
+    title: optionalTrimmed(TITLE_MAX, `Use ${TITLE_MAX} characters or fewer`),
+    capacity: z.number().int().min(2).max(100).optional().nullable(),
+    isLocked: z.boolean().optional(),
+    permissions: z
+      .object({
+        canChat: z.boolean().optional(),
+        canReact: z.boolean().optional(),
+        canShareScreen: z.boolean().optional(),
+      })
+      .optional()
+      .nullable(),
+  })
+  .strict()
+  .refine(
+    (data) => Object.keys(data).length > 0,
+    { message: "Provide at least one setting to update" }
+  );
+
+const lockMeetingSchema = z
+  .object({
+    locked: z.boolean(),
+  })
+  .strict();
+
+const participantIdParamsSchema = meetingCodeParamsSchema.extend({
+  participantId: z.string().uuid('Must be a valid participant ID'),
+});
+
+const muteParticipantSchema = z
+  .object({
+    muted: z.boolean(),
+  })
+  .strict();
+
+const chatHistoryQuerySchema = z
+  .object({
+    limit: z.coerce
+      .number({ invalid_type_error: 'Limit must be a number' })
+      .int('Limit must be a whole number')
+      .min(1, 'Limit must be at least 1')
+      .max(200, 'Return at most 200 messages per page')
+      .default(50),
+    before: z.string().regex(/^\d+$/, 'Cursor must be a message ID').optional(),
+  })
+  .strict();
+
+const createChatMessageSchema = z
+  .object({
+    message: z.string().trim().min(1, 'Message cannot be empty').max(500, 'Message must be 500 characters or fewer'),
+    clientMessageId: z.string().uuid('Client message ID must be a UUID').optional(),
+  })
+  .strict();
+
 module.exports = {
   createMeetingSchema,
   joinMeetingSchema,
@@ -130,4 +185,10 @@ module.exports = {
   DEFAULT_TITLE,
   TITLE_MAX,
   DESCRIPTION_MAX,
+  updateSettingsSchema,
+  lockMeetingSchema,
+  participantIdParamsSchema,
+  muteParticipantSchema,
+  chatHistoryQuerySchema,
+  createChatMessageSchema,
 };

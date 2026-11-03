@@ -34,7 +34,7 @@ async function main() {
     sessions: await prisma.refreshToken.count(),
     meetings: await prisma.meeting.count(),
     participants: await prisma.meetingParticipant.count(),
-    messages: await prisma.message.count(),
+    messages: await prisma.chatMessage.count(),
   };
   console.log('[seed] schema is ready — row counts:', JSON.stringify(counts));
 }

@@ -1,0 +1,46 @@
+# Dependencies
+node_modules
+npm-debug.log
+yarn-error.log
+yarn.lock
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Testing
+coverage
+.nyc_output
+playwright-report
+test-results
+
+# Development
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# Git
+.git
+.gitignore
+
+# Documentation
+docs
+*.md
+
+# Logs
+logs
+*.log
+
+# Build artifacts (will be created in container)
+dist
+build
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Vite cache
+.vite

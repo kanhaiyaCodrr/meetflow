@@ -118,7 +118,75 @@ const paths = {
     </>
   ),
   signal: <path d="M4 13.4V16M9 9.6V16M14 5.8v10.2" />,
+  screenShare: (
+    <>
+      <rect x="2.5" y="3.5" width="15" height="10.5" rx="1.5" />
+      <path d="M7 17h6M10 14v3M7.5 9l2.5-2.5L12.5 9M10 6.5V11" />
+    </>
+  ),
+  record: (
+    <>
+      <circle cx="10" cy="10" r="5" fill="currentColor" />
+    </>
+  ),
+  smile: (
+    <>
+      <circle cx="10" cy="10" r="7.5" />
+      <path d="M7.5 8.5h.01M12.5 8.5h.01M7 12a3.5 3.5 0 0 0 6 0" />
+    </>
+  ),
+  chevronLeft: <path d="m12.5 5-5 5 5 5" />,
+  settings: (
+    <>
+      <circle cx="10" cy="10" r="2.5" />
+      <path d="M10 3.8V2M10 18v-1.8M3.8 10H2M18 10h-1.8M5.6 5.6l-1.3-1.3M15.7 15.7l-1.3-1.3M14.4 5.6l1.3-1.3M4.3 15.7l1.3-1.3" />
+    </>
+  ),
+  sliders: (
+    <>
+      <path d="M4 6h12M4 10h12M4 14h12" />
+      <circle cx="8" cy="6" r="1.5" fill="currentColor" stroke="none" />
+      <circle cx="14" cy="10" r="1.5" fill="currentColor" stroke="none" />
+      <circle cx="7" cy="14" r="1.5" fill="currentColor" stroke="none" />
+    </>
+  ),
+  volume: (
+    <>
+      <path d="M3 7.5h3l4-3.5v12l-4-3.5H3V7.5z" />
+      <path d="M15 6.5a5 5 0 0 1 0 7M12.5 8.5a2.5 2.5 0 0 1 0 3" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="4.2" y="8.6" width="11.6" height="8" rx="2.2" />
+      <path d="M7 8.6V6a3 3 0 0 1 6 0" />
+    </>
+  ),
+  fullscreen: (
+    <>
+      <path d="M3 7V3h4M17 7V3h-4M3 13v4h4M17 13v4h-4" />
+    </>
+  ),
+  fullscreenExit: (
+    <>
+      <path d="M7 3v4H3M13 3v4h4M7 17v-4H3M13 17v-4h4" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4.5 5.5h11M7.5 5.5V3.8a1.3 1.3 0 0 1 1.3-1.3h2.4a1.3 1.3 0 0 1 1.3 1.3v1.7M5.8 5.5l.8 11a1.5 1.5 0 0 0 1.5 1.4h3.8a1.5 1.5 0 0 0 1.5-1.4l.8-11" />
+      <path d="M8.5 9v5.5M11.5 9v5.5" />
+    </>
+  ),
+  dotsVertical: (
+    <>
+      <circle cx="10" cy="5" r="1.5" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="10" r="1.5" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="15" r="1.5" fill="currentColor" stroke="none" />
+    </>
+  ),
 };
+
 
 /**
  * @param {{ name: keyof typeof paths, size?: number, className?: string, strokeWidth?: number }} props

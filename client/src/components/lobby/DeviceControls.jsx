@@ -36,6 +36,9 @@ export function DeviceControls({ media }) {
   const showRetry = canAsk && (status === MEDIA.FAILED || status === MEDIA.RELEASED);
   const showCameraAsk = canAsk && !videoAvailable;
   const showMicAsk = canAsk && !audioAvailable;
+  // Audio-only recovery: camera failed but microphone works. Offer a retry
+  // so the user can switch microphones or re-prompt.
+  const showAudioOnlyRecovery = canAsk && status === MEDIA.AUDIO_ONLY;
 
   return (
     <div className="mt-4">
@@ -60,7 +63,7 @@ export function DeviceControls({ media }) {
         {statusLine({ status, failure, camReason, micReason, requesting, videoAvailable, audioAvailable })}
       </p>
 
-      {showRetry || showCameraAsk || showMicAsk ? (
+      {showRetry || showCameraAsk || showMicAsk || showAudioOnlyRecovery ? (
         <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
           {showRetry ? (
             <Button size="sm" variant="secondary" icon="refresh" onClick={() => media.retry()}>
@@ -75,6 +78,11 @@ export function DeviceControls({ media }) {
           {showMicAsk ? (
             <Button size="sm" variant="ghost" onClick={() => media.request('audio')}>
               Use microphone only
+            </Button>
+          ) : null}
+          {showAudioOnlyRecovery ? (
+            <Button size="sm" variant="secondary" icon="mic" onClick={() => media.request('audio')}>
+              Retry microphone
             </Button>
           ) : null}
         </div>

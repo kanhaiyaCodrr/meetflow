@@ -4,6 +4,8 @@ const express = require('express');
 
 const meetingController = require('../controllers/meeting.controller');
 const participantController = require('../controllers/participant.controller');
+const moderationController = require('../controllers/moderation.controller');
+const chatController = require('../controllers/chat.controller');
 const { requireAuth } = require('../middleware/requireAuth');
 const { validate } = require('../middleware/validate');
 const {
@@ -12,6 +14,12 @@ const {
   meetingCodeParamsSchema,
   joinMeetingSchema,
   emptyBodySchema,
+  updateSettingsSchema,
+  lockMeetingSchema,
+  participantIdParamsSchema,
+  muteParticipantSchema,
+  chatHistoryQuerySchema,
+  createChatMessageSchema
 } = require('../validation/meeting.schemas');
 
 /**
@@ -50,6 +58,7 @@ router.get('/:code', validate('params', meetingCodeParamsSchema), meetingControl
 // different questions (what is this meeting vs how do I send someone here), and
 // only one of them renders an image.
 router.get('/:code/share', validate('params', meetingCodeParamsSchema), meetingController.share);
+router.delete('/:code', validate('params', meetingCodeParamsSchema), meetingController.remove);
 
 /* -------------------------------------------------------------------------- */
 /* Room membership (Phase 6)                                                   */
@@ -83,6 +92,60 @@ router.post(
   validate('params', meetingCodeParamsSchema),
   validate('body', emptyBodySchema),
   participantController.beat
+);
+
+/* -------------------------------------------------------------------------- */
+/* Moderation & Settings (Phase 8)                                             */
+/* -------------------------------------------------------------------------- */
+
+router.patch(
+  '/:code/settings',
+  validate('params', meetingCodeParamsSchema),
+  validate('body', updateSettingsSchema),
+  moderationController.updateSettings
+);
+
+router.post(
+  '/:code/lock',
+  validate('params', meetingCodeParamsSchema),
+  validate('body', lockMeetingSchema),
+  moderationController.lockMeeting
+);
+
+router.post(
+  '/:code/end',
+  validate('params', meetingCodeParamsSchema),
+  validate('body', emptyBodySchema),
+  moderationController.endMeetingForAll
+);
+
+router.delete(
+  '/:code/participants/:participantId',
+  validate('params', participantIdParamsSchema),
+  moderationController.removeParticipant
+);
+
+router.patch(
+  '/:code/participants/:participantId/mute',
+  validate('params', participantIdParamsSchema),
+  validate('body', muteParticipantSchema),
+  moderationController.muteParticipant
+);
+
+/* -------------------------------------------------------------------------- */
+/* Persistent chat (Phase 8)                                                  */
+/* -------------------------------------------------------------------------- */
+
+router.get(
+  '/:meetingRef/messages',
+  validate('query', chatHistoryQuerySchema),
+  chatController.getMessages
+);
+
+router.post(
+  '/:meetingRef/messages',
+  validate('body', createChatMessageSchema),
+  chatController.createMessage
 );
 
 module.exports = router;

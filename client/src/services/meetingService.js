@@ -28,4 +28,12 @@ export const meetingService = {
    * the image costs a render and most rows are never opened.
    */
   share: (code) => requestData({ url: `/meetings/${encodeURIComponent(code)}/share`, method: 'GET' }),
+
+  /** Phase 8 Moderation / Settings */
+  updateSettings: (code, patch) => requestData({ url: `/meetings/${encodeURIComponent(code)}/settings`, method: 'PATCH', data: patch }),
+  lockMeeting: (code, locked) => requestData({ url: `/meetings/${encodeURIComponent(code)}/lock`, method: 'POST', data: { locked } }),
+  endMeeting: (code) => requestData({ url: `/meetings/${encodeURIComponent(code)}/end`, method: 'POST' }),
+  removeParticipant: (code, participantId) => requestData({ url: `/meetings/${encodeURIComponent(code)}/participants/${participantId}`, method: 'DELETE' }),
+  muteParticipant: (code, participantId, muted) => requestData({ url: `/meetings/${encodeURIComponent(code)}/participants/${participantId}/mute`, method: 'PATCH', data: { muted } }),
+  delete: (code) => requestData({ url: `/meetings/${encodeURIComponent(code)}`, method: 'DELETE' }),
 };

@@ -62,9 +62,18 @@ export function createSignallingTransport({
   onPeerLeft,
   onPresence,
   onPeerState,
+  onChatMessage,
+  onReaction,
+  onRecordingStatus,
+  onSettingsUpdated,
+  onMeetingLocked,
+  onMeetingEnded,
+  onParticipantRemoved,
+  onParticipantMuted,
   onStatus,
   onError,
 }) {
+
   if (!supportsSignalling()) return null;
 
   // Same origin, `/socket.io` — the same rule the REST client already follows (`API_BASE_URL` is
@@ -137,8 +146,8 @@ export function createSignallingTransport({
     // was delivered alongside: indicators arrive complete rather than whenever someone next mutes.
     for (const entry of event?.participantStates ?? []) {
       if (!entry?.participantId || entry.participantId === selfId) continue;
-      if (entry.audio === undefined && entry.video === undefined) continue;
-      onPeerState?.(entry.participantId, { audio: entry.audio, video: entry.video });
+      if (entry.audio === undefined && entry.video === undefined && entry.screen === undefined) continue;
+      onPeerState?.(entry.participantId, { audio: entry.audio, video: entry.video, screen: entry.screen });
     }
     // Arrival discovery is this list, not a `hello` broadcast: whoever is already in the meeting
     // has been told we joined by the same event that tells us who they are.
@@ -164,7 +173,47 @@ export function createSignallingTransport({
 
   socket.on('participant:state', (event) => {
     if (closed || !event?.participantId || event.participantId === selfId) return;
-    onPeerState?.(event.participantId, { audio: event.audio, video: event.video });
+    onPeerState?.(event.participantId, { audio: event.audio, video: event.video, screen: event.screen });
+  });
+
+  socket.on('chat:message', (event) => {
+    if (closed || !event) return;
+    onChatMessage?.(event);
+  });
+
+  socket.on('meeting:reaction', (event) => {
+    if (closed || !event) return;
+    onReaction?.(event);
+  });
+
+  socket.on('recording:status', (event) => {
+    if (closed || !event) return;
+    onRecordingStatus?.(event);
+  });
+
+  socket.on('meeting:settings_updated', (event) => {
+    if (closed || !event) return;
+    onSettingsUpdated?.(event);
+  });
+
+  socket.on('meeting:locked', (event) => {
+    if (closed || !event) return;
+    onMeetingLocked?.(event);
+  });
+
+  socket.on('meeting:ended', (event) => {
+    if (closed || !event) return;
+    onMeetingEnded?.(event);
+  });
+
+  socket.on('participant:removed', (event) => {
+    if (closed || !event) return;
+    onParticipantRemoved?.(event);
+  });
+
+  socket.on('participant:muted', (event) => {
+    if (closed || !event) return;
+    onParticipantMuted?.(event.participantId, event.muted);
   });
 
   socket.on('socket:error', (event) => {
@@ -190,11 +239,36 @@ export function createSignallingTransport({
     }
   }
 
+  function sendChat(message, clientMessageId) {
+    if (closed || !admitted || !message || !clientMessageId) return Promise.reject(new Error('Cannot send message right now'));
+    return new Promise((resolve, reject) => {
+      socket.timeout(5000).emit('chat:send', { message, clientMessageId }, (err, res) => {
+        if (err || !res?.ok) reject(new Error(res?.error?.message ?? 'Failed to send chat'));
+        else resolve(res.message);
+      });
+    });
+  }
+
+  function sendReaction(emoji) {
+    if (closed || !admitted || !emoji) return false;
+    socket.emit('meeting:reaction', { emoji });
+    return true;
+  }
+
+  function sendRecordingStatus(status) {
+    if (closed || !admitted || !status) return false;
+    socket.emit('recording:status', { status });
+    return true;
+  }
+
   return {
     kind: TRANSPORT_KIND,
     /** Subscribes to this meeting's signalling — and re-subscribes on every reconnect. */
     announce,
     send,
+    sendChat,
+    sendReaction,
+    sendRecordingStatus,
     /**
      * Leaves the signalling room. Presence only: the seat is released by
      * `POST /:code/leave`, which stays the one path that ends a meeting.
@@ -211,7 +285,7 @@ export function createSignallingTransport({
      */
     publishState: (state) => {
       if (closed || !admitted) return false;
-      socket.emit('participant:state', { audio: Boolean(state?.audio), video: Boolean(state?.video) });
+      socket.emit('participant:state', { audio: Boolean(state?.audio), video: Boolean(state?.video), screen: Boolean(state?.screen) });
       return true;
     },
     /** How many signalling messages this connection has sent — the relay's own view, not a guess. */

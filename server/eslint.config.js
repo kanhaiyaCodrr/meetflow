@@ -26,6 +26,7 @@ module.exports = [
         // The seat sweep in the signalling gateway needs the pair, not just the setter.
         clearInterval: 'readonly',
         structuredClone: 'readonly',
+        fetch: 'readonly',
       },
     },
     rules: {

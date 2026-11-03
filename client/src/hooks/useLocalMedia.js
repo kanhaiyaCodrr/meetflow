@@ -53,6 +53,23 @@ function statusFor(kind) {
 }
 
 /**
+ * Whether a media error is camera-related (so an audio-only fallback is worth trying).
+ * A microphone-only error means retrying audio-only is pointless.
+ */
+function isCameraError(error) {
+  if (!error) return false;
+  const name = typeof error?.name === 'string' ? error.name : '';
+  return [
+    'NotFoundError',
+    'DevicesNotFoundError',
+    'NotReadableError',
+    'TrackStartError',
+    'OverconstrainedError',
+    'AbortError',
+  ].includes(name);
+}
+
+/**
  * A MediaStreamTrack is an EventTarget in browsers; a minimal stand-in may only
  * support `onended`. Attach whichever exists and always return the detach.
  */
@@ -199,6 +216,62 @@ export function useLocalMedia({ autoStart = true } = {}) {
     } catch (error) {
       if (disposedRef.current || requestIdRef.current !== id) return null;
 
+      // Audio-only fallback: when a combined request fails with a camera-related
+      // error, retry with audio only so a missing/broken camera does not take the
+      // microphone down with it.
+      if (kind === 'both' && isCameraError(error)) {
+        console.warn('[useLocalMedia] Combined request failed, retrying audio-only', error?.name);
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia(constraintsFor('audio'));
+
+          if (disposedRef.current || requestIdRef.current !== id) {
+            audioStream?.getTracks?.().forEach((track) => {
+              try { track.stop(); } catch { /* ignore */ }
+            });
+            return null;
+          }
+
+          streamRef.current = audioStream;
+          detachRef.current = (audioStream.getTracks?.() ?? []).map((track) => addEndedListener(track, handleTracksEnded));
+
+          const audioTrack = audioStream.getAudioTracks?.()[0] ?? null;
+
+          setState((prev) => ({
+            ...prev,
+            status: MEDIA.AUDIO_ONLY,
+            stream: audioStream,
+            failure: null,
+            videoEnabled: false,
+            audioEnabled: Boolean(audioTrack),
+            issues: {
+              video: describeMediaError(error),
+              audio: null,
+            },
+          }));
+
+          console.info('[useLocalMedia] Audio-only stream acquired after camera failure');
+          return audioStream;
+        } catch (audioError) {
+          if (disposedRef.current || requestIdRef.current !== id) return null;
+          // Both failed — report the original error (camera) as primary, audio as secondary
+          const failure = describeMediaError(audioError);
+          setState((prev) => ({
+            ...prev,
+            status: MEDIA.FAILED,
+            stream: null,
+            videoEnabled: false,
+            audioEnabled: false,
+            failure,
+            issues: {
+              video: describeMediaError(error),
+              audio: failure,
+            },
+          }));
+          console.error('[useLocalMedia] Both combined and audio-only requests failed', audioError?.name);
+          return null;
+        }
+      }
+
       const failure = describeMediaError(error);
       setState((prev) => ({
         ...prev,
@@ -212,6 +285,7 @@ export function useLocalMedia({ autoStart = true } = {}) {
           audio: kind === 'video' ? prev.issues.audio : failure,
         },
       }));
+      console.error('[useLocalMedia] getUserMedia failed', error?.name);
       return null;
     }
   }, [handleTracksEnded, releaseStream, support.supported]);
@@ -272,7 +346,18 @@ export function useLocalMedia({ autoStart = true } = {}) {
         ? streamRef.current?.getVideoTracks?.()[0]
         : streamRef.current?.getAudioTracks?.()[0];
 
-    if (!track || track.readyState === 'ended') return false;
+    if (!track) {
+      console.warn(`[useLocalMedia] setTrackEnabled('${kind}', ${enabled}) — no track in stream`, {
+        hasStream: !!streamRef.current,
+        streamTracks: streamRef.current?.getTracks?.().map((t) => t.kind),
+      });
+      return false;
+    }
+
+    if (track.readyState === 'ended') {
+      console.warn(`[useLocalMedia] setTrackEnabled('${kind}', ${enabled}) — track already ended`);
+      return false;
+    }
 
     track.enabled = enabled;
 

@@ -1,4 +1,5 @@
 import { useMediaSink } from '../../hooks/useMediaSink';
+import { useSpeaking } from '../../hooks/useSpeaking';
 import { initialsFromName } from '../../utils/displayName';
 import { Icon } from '../ui/Icon';
 
@@ -11,16 +12,34 @@ import { Icon } from '../ui/Icon';
  * it, not a second copy, so what you can see not working is exactly what they
  * receive.
  */
-export function SelfTile({ media, displayName, compact = false }) {
+export function SelfTile({
+  media,
+  displayName,
+  compact = false,
+  isHost = false,
+  screenStream = null,
+  isSharingScreen = false,
+}) {
   // The element always holds the stream; `opacity` is what hides it. Toggling
   // `srcObject` instead would tear down and re-attach the video pipeline on every
   // camera button press, and a tile that reloads is a tile that flashes.
-  const videoRef = useMediaSink(media.stream);
-  const showVideo = Boolean(media.stream) && media.videoEnabled && media.videoAvailable;
+  const activeStream = isSharingScreen && screenStream ? screenStream : media.stream;
+  const videoRef = useMediaSink(activeStream);
+  const showVideo = isSharingScreen
+    ? Boolean(screenStream)
+    : Boolean(media.stream) && media.videoEnabled && media.videoAvailable;
+  // Speaking detection: only active when mic is on and not muted
+  const isSpeaking = useSpeaking(media.stream, { enabled: media.audioEnabled && media.audioAvailable });
 
   return (
     <figure
-      className="relative flex h-full min-h-0 flex-col overflow-hidden rounded-xl bg-canvas ring-1 ring-inset ring-border-strong"
+      className={`relative flex h-full w-full min-h-0 max-w-5xl flex-col overflow-hidden rounded-2xl bg-surface-raised ring-inset shadow-md transition-all duration-150 ${
+        compact ? 'max-w-none shadow-2xl' : 'max-h-[calc(100vh-160px)] aspect-auto sm:aspect-video'
+      } ${
+        isSpeaking
+          ? 'ring-2 ring-success shadow-[0_0_0_2px_rgba(34,197,94,0.35)]'
+          : 'ring-1 ring-border-strong'
+      }`}
       aria-label="Your own video"
     >
       <video
@@ -29,7 +48,9 @@ export function SelfTile({ media, displayName, compact = false }) {
         muted
         playsInline
         aria-hidden="true"
-        className={`h-full w-full flex-1 -scale-x-100 object-cover transition-opacity duration-200 ${showVideo ? 'opacity-100' : 'opacity-0'}`}
+        className={`h-full w-full flex-1 transition-opacity duration-200 ${
+          showVideo ? 'opacity-100' : 'opacity-0'
+        } ${isSharingScreen ? 'object-contain bg-canvas' : '-scale-x-100 object-cover'}`}
       />
 
       {!showVideo ? (
@@ -55,8 +76,28 @@ export function SelfTile({ media, displayName, compact = false }) {
 
       <figcaption className={`absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-canvas/90 to-transparent px-2.5 py-1.5 ${compact ? 'text-[11.5px]' : 'text-[13px]'}`}>
         <span className="truncate font-medium text-ink">{displayName || 'You'}</span>
-        <span className="text-ink-faint">(you)</span>
-        {!media.audioEnabled ? <Icon name="micOff" size={13} className="ml-auto shrink-0 text-warning" /> : null}
+        {isHost && <Icon name="crown" size={12} className="text-amber-500" title="Host" />}
+        {isSharingScreen ? (
+          <span className="flex items-center gap-1 text-accent font-medium text-[11px]">
+            <Icon name="screenShare" size={12} />
+            (Your screen)
+          </span>
+        ) : (
+          <span className="text-ink-faint">(you)</span>
+        )}
+        {isSpeaking && media.audioEnabled ? (
+          <span className="ml-auto flex items-end gap-0.5" aria-label="Speaking">
+            {[3, 5, 7, 5, 3].map((h, i) => (
+              <span
+                key={i}
+                className="rounded-sm bg-success animate-pulse"
+                style={{ width: '2px', height: `${h}px`, animationDelay: `${i * 60}ms` }}
+              />
+            ))}
+          </span>
+        ) : !media.audioEnabled ? (
+          <Icon name="micOff" size={13} className="ml-auto shrink-0 text-warning" />
+        ) : null}
       </figcaption>
     </figure>
   );

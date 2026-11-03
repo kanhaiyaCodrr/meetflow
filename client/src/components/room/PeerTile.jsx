@@ -5,6 +5,8 @@ import { useMediaSink } from '../../hooks/useMediaSink';
 import { Icon } from '../ui/Icon';
 import { Button } from '../ui/Button';
 import { initialsFromName } from '../../utils/displayName';
+import { ConnectionQualityBadge } from './ConnectionQualityBadge';
+import { SpeakingIndicator } from './SpeakingIndicator';
 
 /**
  * One remote participant: what their camera looks like, and what their connection
@@ -74,7 +76,9 @@ export function PeerTile({ peer, compact = false }) {
 
   return (
     <figure
-      className="relative flex h-full min-h-0 flex-col overflow-hidden rounded-xl bg-canvas ring-1 ring-inset ring-border-strong"
+      className={`relative flex h-full w-full min-h-0 max-w-5xl flex-col overflow-hidden rounded-2xl bg-surface-raised ring-1 ring-inset ring-border-strong shadow-md transition-all duration-150 ${
+        compact ? 'max-w-none shadow-2xl' : 'max-h-[calc(100vh-160px)] aspect-auto sm:aspect-video'
+      }`}
       aria-busy={peer.state !== 'connected'}
     >
       <video
@@ -82,7 +86,7 @@ export function PeerTile({ peer, compact = false }) {
         autoPlay
         playsInline
         aria-label={showVideo ? `Video from ${peer.displayName}` : undefined}
-        className={`h-full w-full flex-1 object-cover transition-opacity duration-200 ${showVideo ? 'opacity-100' : 'opacity-0'}`}
+        className={`h-full w-full flex-1 object-contain bg-canvas transition-opacity duration-200 ${showVideo ? 'opacity-100' : 'opacity-0'}`}
       />
 
       {!showVideo ? (
@@ -102,13 +106,17 @@ export function PeerTile({ peer, compact = false }) {
         }`}
       >
         <span className="truncate font-medium text-ink">{peer.displayName || 'A participant'}</span>
+        {peer.isHost && <Icon name="crown" size={12} className="text-amber-500" title="Host" />}
         {micOff ? <Icon name="micOff" size={13} className="text-warning" title="Microphone off" /> : null}
         {camOff && peer.hasVideo ? <Icon name="videoOff" size={13} className="text-warning" title="Camera off" /> : null}
-        {peer.state === 'connected' ? (
-          <Icon name="signal" size={13} className="ml-auto shrink-0 text-success" title={label} />
-        ) : (
-          <span className="ml-auto shrink-0 text-ink-muted">{compact ? null : label}</span>
-        )}
+        <span className="ml-auto shrink-0 flex items-center gap-1.5">
+          {peer.hasAudio && <SpeakingIndicator audioLevel={peer.stats?.audioLevel ?? 0} size={compact ? 'sm' : 'md'} />}
+          {peer.state === 'connected' ? (
+            <ConnectionQualityBadge quality={peer.quality ?? 'good'} stats={peer.stats} size="sm" />
+          ) : (
+            <span className="text-ink-muted text-[10px]">{compact ? null : label}</span>
+          )}
+        </span>
       </figcaption>
 
       {needsGesture && showVideo ? (

@@ -10,31 +10,31 @@
  * tiles readable. Light surfaces for auth/marketing pages are added in Phase 2.
  */
 @theme {
-  --color-canvas: #0b0f14;
-  --color-surface: #121821;
-  --color-surface-raised: #18212c;
-  --color-surface-overlay: #1f2a36;
+  --color-canvas: #f8fafc;
+  --color-surface: #ffffff;
+  --color-surface-raised: #f1f5f9;
+  --color-surface-overlay: #e2e8f0;
 
-  --color-border-subtle: #253140;
-  --color-border-strong: #374757;
+  --color-border-subtle: #e2e8f0;
+  --color-border-strong: #cbd5e1;
 
-  --color-ink: #e8eef5;
-  --color-ink-muted: #9db0c2;
-  --color-ink-faint: #6b7f91;
+  --color-ink: #0f172a;
+  --color-ink-muted: #475569;
+  --color-ink-faint: #64748b;
 
-  --color-accent: #00c8b8;
-  --color-accent-strong: #00ab9d;
-  --color-accent-soft: #0c3b38;
+  --color-accent: #0284c7;
+  --color-accent-strong: #0369a1;
+  --color-accent-soft: #e0f2fe;
 
-  --color-danger: #ff6b6b;
-  --color-warning: #ffc14d;
-  --color-success: #46dd8a;
+  --color-danger: #ef4444;
+  --color-warning: #f59e0b;
+  --color-success: #10b981;
 
   --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --font-mono: ui-monospace, 'SFMono-Regular', 'Menlo', monospace;
 
   --radius-card: 14px;
-  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.35), 0 18px 40px -24px rgb(0 0 0 / 0.65);
+  --shadow-panel: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 10px 15px -3px rgb(0 0 0 / 0.05);
 }
 
 @layer base {
@@ -63,6 +63,22 @@
   [hidden] {
     display: none !important;
   }
+
+  button,
+  a,
+  [role="button"],
+  [role="switch"],
+  input[type="submit"],
+  input[type="button"],
+  input[type="checkbox"],
+  select {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
 }
 
 @layer components {
@@ -85,8 +101,28 @@
   }
 }
 
+@keyframes floatFade {
+  0% {
+    transform: translateY(0) scale(0.8);
+    opacity: 1;
+  }
+  70% {
+    transform: translateY(-80px) scale(1.1);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(-130px) scale(1);
+    opacity: 0;
+  }
+}
+
+.animate-float-fade {
+  animation: floatFade 2.6s ease-out forwards;
+}
+
 /* Users who ask the OS to reduce motion get no pulsing or transitions. */
 @media (prefers-reduced-motion: reduce) {
+
   *,
   *::before,
   *::after {

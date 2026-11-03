@@ -61,15 +61,20 @@ export function DashboardPage() {
         onStart={() => document.getElementById('meeting-topic')?.focus()}
       />
 
+      
+
       <Panel title="Your account" icon="user">
         <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <Field label="Name">{user?.name}</Field>
           <Field label="Email" mono>
             {user?.email}
           </Field>
+
+
           <Field label="Last sign-in">{formatDateTime(user?.lastLoginAt)}</Field>
           <Field label="Member since">{formatDateTime(user?.createdAt)}</Field>
         </dl>
+
 
         {user?.avatarUrl ? (
           <p className="mt-4 flex items-center gap-2 text-[12.5px] text-ink-muted">

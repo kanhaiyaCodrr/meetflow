@@ -63,6 +63,7 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
         camOn: entry.camOn,
         remoteStream: entry.remoteStream,
         stats: entry.stats,
+        quality: entry.quality || 'unknown',
         note: entry.note,
       }))
     );
@@ -169,7 +170,17 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
     (id, state) => {
       const entry = handlesRef.current.get(id);
       if (!entry || !state) return false;
-      patch(id, { micOn: state.audio, camOn: state.video });
+      patch(id, { micOn: state.audio, camOn: state.video, isSharingScreen: Boolean(state.screen) });
+      return true;
+    },
+    [patch]
+  );
+
+  const setPeerMuted = useCallback(
+    (id, muted) => {
+      const entry = handlesRef.current.get(id);
+      if (!entry) return false;
+      patch(id, { micOn: muted === false ? entry.micOn : false });
       return true;
     },
     [patch]
@@ -311,6 +322,13 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
     return entries.map((entry) => ({ id: entry.id, stats: entry.stats }));
   }, [publish]);
 
+  const replaceVideoTrack = useCallback(async (newTrack) => {
+    const entries = Array.from(handlesRef.current.values());
+    await Promise.all(
+      entries.map((entry) => entry.handle?.replaceVideoTrack(newTrack).catch(() => false))
+    );
+  }, []);
+
   // The Map itself outlives every render, so the cleanup works on the captured
   // handle rather than reaching for the ref after unmount.
   useEffect(() => {
@@ -334,7 +352,9 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
     dropPeer,
     feedSignal,
     setPeerState,
+    setPeerMuted,
     restartAll,
+    replaceVideoTrack,
     sayGoodbyeAll,
     closeAll,
     collectStats,
@@ -342,3 +362,4 @@ export function useRoomPeers({ selfId, iceServers, localStream, send, roommates 
     supported: supportsWebRTC(),
   };
 }
+

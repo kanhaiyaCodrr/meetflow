@@ -41,6 +41,25 @@ function createApp() {
   // Unversioned liveness target for container/PaaS health checks.
   app.get('/health', (_req, res) => res.status(200).json({ status: 'ok' }));
 
+  // Detailed health check with database connectivity (for monitoring)
+  app.get('/health/detailed', async (_req, res, next) => {
+    try {
+      const { prisma } = require('./config/prisma');
+      await prisma.$queryRaw`SELECT 1`;
+      res.status(200).json({
+        status: 'ok',
+        database: 'connected',
+        timestamp: new Date().toISOString(),
+      });
+    } catch (error) {
+      res.status(503).json({
+        status: 'degraded',
+        database: 'disconnected',
+        timestamp: new Date().toISOString(),
+      });
+    }
+  });
+
   app.use('/api', apiLimiter, apiRoutes);
 
   app.use(notFoundHandler);

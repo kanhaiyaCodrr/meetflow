@@ -53,6 +53,14 @@ function buildHelmet() {
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     referrerPolicy: { policy: 'no-referrer' },
     contentSecurityPolicy: config.isProduction,
+    hsts: config.isProduction ? {
+      maxAge: 31536000, // 1 year
+      includeSubDomains: true,
+      preload: true
+    } : false,
+    noSniff: true,
+    frameguard: { action: 'deny' },
+    xssFilter: true,
   });
 }
 

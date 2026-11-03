@@ -49,4 +49,9 @@ const share = asyncHandler(async (req, res) => {
   return sendSuccess(res, { message: 'Share details ready', data: payload });
 });
 
-module.exports = { create, list, resolve, share };
+const remove = asyncHandler(async (req, res) => {
+  const result = await meetingService.deleteMeeting(req.params.code, req.user.id);
+  return sendSuccess(res, { message: 'Meeting deleted', data: result });
+});
+
+module.exports = { create, list, resolve, share, remove };

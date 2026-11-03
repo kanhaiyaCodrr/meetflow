@@ -29,8 +29,22 @@
  */
 
 const participantService = require('../../services/participant.service');
+const chatService = require('../../services/chat.service');
 const logger = require('../../utils/logger');
-const { SOCKET_ERROR, canonicalCode, checkSignal, checkState, createRateGate, meetingRoom } = require('./signalPolicy');
+const {
+  SOCKET_ERROR,
+  canonicalCode,
+  checkSignal,
+  checkState,
+  checkReaction,
+  checkChat,
+  checkRecording,
+  createRateGate,
+  MAX_CHAT_MESSAGES_PER_WINDOW,
+  CHAT_WINDOW_MS,
+  meetingRoom,
+} = require('./signalPolicy');
+
 
 /** Only ever sent to the room, and only when it would teach somebody something they can act on. */
 const RATE_WARN_EVERY = 5;
@@ -62,6 +76,7 @@ function registerMeetingGateway(io) {
    */
   const states = new Map();
   const gates = new WeakMap();
+  const chatGates = new WeakMap();
 
   function indexOf(code) {
     let index = rooms.get(code);
@@ -122,7 +137,7 @@ function registerMeetingGateway(io) {
     }
 
     index.set(seat.participantId, socket.id);
-    seats.set(socket, { code: seat.code, participantId: seat.participantId });
+    seats.set(socket, { code: seat.code, meetingId: seat.meetingId, participantId: seat.participantId });
 
     await socket.join(room);
     // Diagnostic, and deliberately not awaited by the reply: a database that is briefly unhappy
@@ -230,6 +245,78 @@ function registerMeetingGateway(io) {
     socket.to(meetingRoom(held.code)).emit('participant:state', { participantId: held.participantId, ...state });
   }
 
+  async function relayChat(socket, raw, ack) {
+    const held = seats.get(socket);
+    if (!held) return fail(socket, SOCKET_ERROR.NOT_SEATED, ack);
+
+    const checked = checkChat(raw);
+    if (!checked) return fail(socket, { code: 'INVALID_CHAT', message: 'Invalid chat message' }, ack);
+
+    const chatGate = chatGateFor(socket);
+    if (!chatGate.allow()) return fail(socket, SOCKET_ERROR.SLOW_DOWN, ack);
+
+    try {
+      // The socket was admitted only after `seatFor` checked this exact user and
+      // meeting. Re-checking the row prevents a stale connection from writing
+      // after its seat has been released.
+      const participant = await participantService.getParticipantById(held.participantId);
+      if (!participant || participant.userId !== socket.data.user?.id || participant.meetingId !== held.meetingId) {
+        return fail(socket, SOCKET_ERROR.NOT_SEATED, ack);
+      }
+
+      const saved = await chatService.createMessage({
+        meetingId: participant.meetingId,
+        senderId: socket.data.user.id,
+        senderName: participant.displayName,
+        message: checked.message,
+        clientMessageId: checked.clientMessageId,
+      });
+      const messagePayload = {
+        ...saved.message,
+        participantId: held.participantId,
+      };
+
+      // A retry returns the same row but does not publish it again.
+      if (saved.created) io.to(meetingRoom(held.code)).emit('chat:message', messagePayload);
+      if (typeof ack === 'function') ack({ ok: true, message: messagePayload });
+    } catch (error) {
+      logger.error('Failed to save chat message', { message: error.message, participantId: held.participantId });
+      return fail(socket, { code: 'CHAT_SAVE_FAILED', message: 'Could not save message' }, ack);
+    }
+  }
+
+  function relayReaction(socket, raw) {
+    const held = seats.get(socket);
+    if (!held) return;
+
+    const checked = checkReaction(raw);
+    if (!checked) return;
+
+    const gate = gateFor(socket);
+    if (!gate.allow()) return;
+
+    io.to(meetingRoom(held.code)).emit('meeting:reaction', {
+      participantId: held.participantId,
+      senderName: socket.data.user?.name || 'Participant',
+      emoji: checked.emoji,
+      id: `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+    });
+  }
+
+  function relayRecording(socket, raw) {
+    const held = seats.get(socket);
+    if (!held) return;
+
+    const checked = checkRecording(raw);
+    if (!checked) return;
+
+    io.to(meetingRoom(held.code)).emit('recording:status', {
+      status: checked.status,
+      byParticipantId: held.participantId,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   function gateFor(socket) {
     let gate = gates.get(socket);
     if (!gate) {
@@ -238,6 +325,16 @@ function registerMeetingGateway(io) {
     }
     return gate;
   }
+
+  function chatGateFor(socket) {
+    let gate = chatGates.get(socket);
+    if (!gate) {
+      gate = createRateGate({ windowMs: CHAT_WINDOW_MS, max: MAX_CHAT_MESSAGES_PER_WINDOW });
+      chatGates.set(socket, gate);
+    }
+    return gate;
+  }
+
 
   /**
    * Kicks one participant out of one room, for a reason the room could not see by itself.
@@ -322,6 +419,21 @@ function registerMeetingGateway(io) {
     }
     return evicted;
   }
+  function evictRoom(code) {
+    const canonical = canonicalCode(code);
+    if (!canonical) return 0;
+    
+    const index = rooms.get(canonical);
+    if (!index) return 0;
+    
+    let evicted = 0;
+    for (const participantId of Array.from(index.keys())) {
+      evict(canonical, participantId, { announce: false, disconnect: true });
+      evicted += 1;
+    }
+    return evicted;
+  }
+
   // A timer that keeps the process alive past `server.close()` would hang a deploy; this one is
   // convenience, not a service, and the runtime is allowed to ignore it.
   sweepTimer.unref();
@@ -345,8 +457,12 @@ function registerMeetingGateway(io) {
 
     socket.on('webrtc:signal', (raw) => relaySignal(socket, raw));
     socket.on('participant:state', (raw) => relayState(socket, raw));
+    socket.on('chat:send', (raw, ack) => relayChat(socket, raw, ack));
+    socket.on('meeting:reaction', (raw) => relayReaction(socket, raw));
+    socket.on('recording:status', (raw) => relayRecording(socket, raw));
 
     socket.on('error', (error) => {
+
       logger.warn('Socket error during signalling', { socketId: socket.id, message: error?.message });
     });
 
@@ -361,11 +477,11 @@ function registerMeetingGateway(io) {
   // `app.set('io', io)` exists in `server.js` for exactly this: the REST edge can tell the room
   // something without importing the room, so the dependency only ever points in the direction that
   // avoids a cycle (socket layer → services, controllers → the handle, never the reverse).
-  io.meetflow = { evictUser, capacity: participantService.ROOM_CAPACITY };
+  io.meetflow = { evictUser, evict, evictRoom, meetingRoom, capacity: participantService.ROOM_CAPACITY };
 
   logger.info('Meeting signalling gateway ready', { capacity: participantService.ROOM_CAPACITY, sweepMs: SEAT_SWEEP_MS });
 
-  return { rooms, seats, states, evict, evictUser, stop: () => clearInterval(sweepTimer) };
+  return { rooms, seats, states, evict, evictRoom, evictUser, stop: () => clearInterval(sweepTimer) };
 }
 
 module.exports = { registerMeetingGateway };

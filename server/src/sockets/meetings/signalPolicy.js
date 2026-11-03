@@ -31,6 +31,8 @@ const SDP_TYPES = new Set(['offer', 'answer', 'pranswer', 'rollback']);
 /** Per socket: `MAX_SIGNALS` messages per `WINDOW_MS`, then refusals until the window rolls. */
 const SIGNAL_WINDOW_MS = 10_000;
 const MAX_SIGNALS_PER_WINDOW = 400;
+const MAX_CHAT_MESSAGES_PER_WINDOW = 12;
+const CHAT_WINDOW_MS = 10_000;
 
 const SOCKET_ERROR = {
   NOT_SEATED: { code: 'NOT_SEATED', message: 'You need a seat in this meeting before its signalling room can be joined', retriable: true },
@@ -110,11 +112,36 @@ function checkSignal(raw) {
   };
 }
 
-/** Mic/camera flags are the only state a participant may publish about themselves. */
+/** Mic/camera flags and screen sharing state a participant may publish about themselves. */
 function checkState(raw) {
   if (!raw || typeof raw !== 'object') return null;
   if (typeof raw.audio !== 'boolean' || typeof raw.video !== 'boolean') return null;
-  return { audio: raw.audio, video: raw.video };
+  return { audio: raw.audio, video: raw.video, screen: Boolean(raw.screen) };
+}
+
+const ALLOWED_REACTIONS = new Set(['👍', '👏', '❤️', '😂', '🎉', '🔥']);
+
+function checkReaction(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.emoji !== 'string' || !ALLOWED_REACTIONS.has(raw.emoji)) return null;
+  return { emoji: raw.emoji };
+}
+
+function checkChat(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.message !== 'string') return null;
+  const message = raw.message.trim();
+  if (message.length === 0 || message.length > 500) return null;
+  if (typeof raw.clientMessageId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(raw.clientMessageId)) return null;
+  return { message, clientMessageId: raw.clientMessageId };
+}
+
+const ALLOWED_RECORDING_STATES = new Set(['started', 'paused', 'resumed', 'stopped']);
+
+function checkRecording(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.status !== 'string' || !ALLOWED_RECORDING_STATES.has(raw.status)) return null;
+  return { status: raw.status };
 }
 
 /**
@@ -150,10 +177,15 @@ module.exports = {
   MAX_SDP_CHARS,
   canonicalCode,
   MAX_SIGNALS_PER_WINDOW,
+  MAX_CHAT_MESSAGES_PER_WINDOW,
+  CHAT_WINDOW_MS,
   SIGNAL_WINDOW_MS,
   SOCKET_ERROR,
   checkSignal,
   checkState,
+  checkReaction,
+  checkChat,
+  checkRecording,
   createRateGate,
   isIdString,
   meetingRoom,

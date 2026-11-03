@@ -29,7 +29,8 @@
     "test:share": "bash scripts/test-share.sh",
     "test:lobby": "bash scripts/test-lobby.sh",
     "test:room": "bash scripts/test-room.sh",
-    "test:realtime": "node scripts/test-realtime.mjs"
+    "test:realtime": "node scripts/test-realtime.mjs",
+    "test:chat": "node scripts/test-chat.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.1.0",

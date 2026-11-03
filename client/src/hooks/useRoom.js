@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocalMedia } from './useLocalMedia';
 import { useRoomPeers } from './useRoomPeers';
 import { roomService } from '../services/roomService';
+import { meetingService } from '../services/meetingService';
+import { loadChatHistory } from '../services/chatService';
 import { createSignallingTransport } from '../services/webrtc/transports/socketIo';
 
 /**
@@ -109,6 +111,26 @@ export function useRoom({ code, intent = {} }) {
   const [presentIds, setPresentIds] = useState(null);
   const [leftAt, setLeftAt] = useState(null);
 
+  // Chat, reactions, screen-share and recording state
+  const [messages, setMessages] = useState([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState(null);
+  const [reactions, setReactions] = useState([]);
+  const [isSharingScreen, setIsSharingScreen] = useState(false);
+  const [screenStream, setScreenStream] = useState(null);
+  const screenStreamRef = useRef(null);
+  const [recordingStatus, setRecordingStatus] = useState('idle'); // idle | recording | paused
+  const [recordingDuration, setRecordingDuration] = useState(0);
+  const mediaRecorderRef = useRef(null);
+  const recordedChunksRef = useRef([]);
+  const recordingTimerRef = useRef(null);
+
+  // Phase 8 Moderation State
+  const [isLocked, setIsLocked] = useState(false);
+  const [permissions, setPermissions] = useState(null);
+  const [removedReason, setRemovedReason] = useState(null);
+
   // Read inside timers and event handlers, so those never depend on a render.
   const peersRef = useRef(null);
   const transportRef = useRef(null);
@@ -122,6 +144,7 @@ export function useRoom({ code, intent = {} }) {
   // took the devices away, which is also a decision the user should be able to
   // overrule by joining anyway and turning them on again.
   const devicesReady = skipCheck || media.stream !== null || media.status === 'failed' || media.status === 'unsupported' || media.status === 'released';
+
 
   const join = useCallback(async () => {
     // `join` puts the page into JOINING, and JOINING is what the mount effect reacts
@@ -222,6 +245,47 @@ export function useRoom({ code, intent = {} }) {
   rosterIdsRef.current = rosterIds;
   const roomRef = useRef(room);
   roomRef.current = room;
+  const chatMessageIdsRef = useRef(new Set());
+
+  const appendChatMessage = useCallback((message, { unread = false } = {}) => {
+    if (!message?.id || chatMessageIdsRef.current.has(message.id)) return false;
+    chatMessageIdsRef.current.add(message.id);
+    setMessages((previous) => [...previous, message].sort((a, b) => {
+      const byTime = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      if (byTime) return byTime;
+      return BigInt(a.id) > BigInt(b.id) ? 1 : BigInt(a.id) < BigInt(b.id) ? -1 : 0;
+    }));
+    if (unread) setUnreadChatCount((count) => count + 1);
+    return true;
+  }, []);
+
+  const loadChatHistoryInternal = useCallback(async () => {
+    if (!code) return;
+    setChatLoading(true);
+    setChatError(null);
+    try {
+      const data = await loadChatHistory(code);
+      setMessages((previous) => {
+        const merged = [...previous];
+        for (const message of data.messages || []) {
+          if (!chatMessageIdsRef.current.has(message.id)) {
+            chatMessageIdsRef.current.add(message.id);
+            merged.push(message);
+          }
+        }
+        return merged.sort((a, b) => {
+          const byTime = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+          if (byTime) return byTime;
+          return BigInt(a.id) > BigInt(b.id) ? 1 : BigInt(a.id) < BigInt(b.id) ? -1 : 0;
+        });
+      });
+    } catch (error) {
+      console.error('Failed to load chat history:', error);
+      setChatError('Could not load chat history');
+    } finally {
+      setChatLoading(false);
+    }
+  }, [code]);
   const refreshingRef = useRef(false);
   // A refresh asked for while one is already in flight used to be dropped. In a two-person call
   // that was invisible; in a four-person mesh the events come in bursts, and dropping the one that
@@ -312,6 +376,13 @@ export function useRoom({ code, intent = {} }) {
     return undefined;
   }, [code, join, phase]);
 
+  // Load chat history when successfully joining the room
+  useEffect(() => {
+    if (phase === PHASE.IN_ROOM && code) {
+      void loadChatHistoryInternal();
+    }
+  }, [phase, code, loadChatHistoryInternal]);
+
   /* --- signalling ------------------------------------------------------------ */
 
   useEffect(() => {
@@ -341,7 +412,34 @@ export function useRoom({ code, intent = {} }) {
       },
       onPresence: (ids) => setPresentIds(new Set(ids)),
       onPeerState: (id, state) => peersRef.current?.setPeerState(id, state),
+      onChatMessage: (message) => appendChatMessage(message, { unread: true }),
+      onReaction: (reaction) => {
+        setReactions((prev) => [...prev, { ...reaction, key: `${Date.now()}-${Math.random()}` }]);
+      },
+      onRecordingStatus: (event) => {
+        setRecordingStatus(event.status);
+      },
+      onSettingsUpdated: (event) => {
+        setRoom((prev) => prev ? { ...prev, meeting: { ...prev.meeting, ...event } } : prev);
+        if (event.isLocked !== undefined) setIsLocked(event.isLocked);
+        if (event.permissions !== undefined) setPermissions(event.permissions);
+      },
+      onMeetingLocked: (event) => {
+        setIsLocked(event.locked);
+      },
+      onMeetingEnded: () => {
+        setRemovedReason('ENDED_BY_HOST');
+        setPhase(PHASE.LEFT);
+      },
+      onParticipantRemoved: (event) => {
+        setRemovedReason('REMOVED_BY_HOST');
+        setPhase(PHASE.LEFT);
+      },
+      onParticipantMuted: (participantId, muted) => {
+        peersRef.current?.setPeerMuted?.(participantId, muted);
+      },
       onStatus: (status) => {
+
         // Shut out, as opposed to briefly away: `connect_error` before the first admission means no
         // media connection of any kind can be built, and a room that only says "waiting" hides why.
         if (status.neverAdmitted && !shutOutRef.current) {
@@ -418,7 +516,7 @@ export function useRoom({ code, intent = {} }) {
       setPresentIds(null);
       setSignalling((prev) => (prev.kind === null ? prev : { available: false, connected: false, kind: null }));
     };
-  }, [code, phase, room?.meeting?.code, room?.participant?.id, refreshRoster]);
+  }, [appendChatMessage, code, phase, room?.meeting?.code, room?.participant?.id, refreshRoster]);
 
   /* --- what this participant looks like to everybody else ----------------------
 
@@ -429,8 +527,12 @@ export function useRoom({ code, intent = {} }) {
 
   useEffect(() => {
     if (!signalling.available) return;
-    transportRef.current?.publishState?.({ audio: media.audioEnabled, video: media.videoEnabled });
-  }, [media.audioEnabled, media.videoEnabled, signalling.available]);
+    transportRef.current?.publishState?.({
+      audio: media.audioEnabled,
+      video: Boolean(media.videoEnabled || isSharingScreen),
+      screen: isSharingScreen,
+    });
+  }, [media.audioEnabled, media.videoEnabled, isSharingScreen, signalling.available]);
 
   /* --- the lobby's toggles carry over ---------------------------------------- */
 
@@ -582,15 +684,83 @@ export function useRoom({ code, intent = {} }) {
 
   const enableDevice = useCallback(
     async (kind) => {
-      if (!media.stream) {
-        const stream = await media.request('both');
-        if (!stream) return false;
+      const hasTrack =
+        kind === 'video'
+          ? media.videoAvailable
+          : media.audioAvailable;
+
+      // Already have a working track — just enable it.
+      if (hasTrack) {
+        return kind === 'video' ? media.setVideoEnabled(true) : media.setAudioEnabled(true);
       }
+
+      // No stream at all, or the stream lacks this track — acquire it.
+      // Request the specific kind, not 'both': asking for 'both' when the
+      // camera is broken fails the whole getUserMedia call and the microphone
+      // never gets a chance. Audio-only requests succeed independently.
+      const stream = await media.request(kind);
+      if (!stream) return false;
 
       return kind === 'video' ? media.setVideoEnabled(true) : media.setAudioEnabled(true);
     },
     [media]
   );
+
+  // Phase 8 Moderation Methods
+  const updateSettings = useCallback(async (patch) => {
+    if (!code) return false;
+    try {
+      const updated = await meetingService.updateSettings(code, patch);
+      setRoom((prev) => prev ? { ...prev, meeting: { ...prev.meeting, ...updated } } : prev);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }, [code]);
+
+  const lockMeeting = useCallback(async (locked) => {
+    if (!code) return false;
+    try {
+      await meetingService.lockMeeting(code, locked);
+      setIsLocked(locked);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }, [code]);
+
+  const endMeeting = useCallback(async () => {
+    if (!code) return false;
+    try {
+      await meetingService.endMeeting(code);
+      setPhase(PHASE.LEFT);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }, [code]);
+
+  const removeParticipant = useCallback(async (participantId) => {
+    if (!code || !participantId) return false;
+    try {
+      await meetingService.removeParticipant(code, participantId);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }, [code]);
+
+  const muteParticipant = useCallback(async (participantId, muted) => {
+    if (!code || !participantId) return false;
+    try {
+      await meetingService.muteParticipant(code, participantId, muted);
+      // Immediately reflect in local peer state so UI updates without waiting for socket
+      peersRef.current?.setPeerMuted?.(participantId, muted);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }, [code]);
 
   const toggleVideo = useCallback(() => {
     if (media.videoAvailable) {
@@ -610,6 +780,257 @@ export function useRoom({ code, intent = {} }) {
 
   const connectedCount = peers.peers.filter((peer) => peer.state === 'connected').length;
   const receivingCount = peers.peers.filter((peer) => peer.state === 'connected' && (peer.hasVideo || peer.hasAudio)).length;
+
+  /* --- screen share ----------------------------------------------------------- */
+  const stopScreenShare = useCallback(async () => {
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+    }
+    setScreenStream(null);
+    setIsSharingScreen(false);
+    // Restore camera video track (or null if camera was off)
+    const camTrack = media.videoEnabled && media.stream ? (media.stream.getVideoTracks()[0] ?? null) : null;
+    await peersRef.current?.replaceVideoTrack(camTrack);
+    if (signalling.available) {
+      transportRef.current?.publishState?.({ audio: media.audioEnabled, video: Boolean(camTrack) });
+    }
+  }, [media.videoEnabled, media.stream, media.audioEnabled, signalling.available]);
+
+  const startScreenShare = useCallback(async () => {
+    if (isSharingScreen) {
+      await stopScreenShare();
+      return;
+    }
+    try {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        setNote('Screen sharing is not supported by your browser');
+        return;
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      screenStreamRef.current = stream;
+      setScreenStream(stream);
+      const screenTrack = stream.getVideoTracks()[0];
+
+      if (screenTrack) {
+        screenTrack.onended = () => {
+          void stopScreenShare();
+        };
+        await peersRef.current?.replaceVideoTrack(screenTrack);
+        setIsSharingScreen(true);
+        if (signalling.available) {
+          transportRef.current?.publishState?.({ audio: media.audioEnabled, video: true });
+        }
+      }
+    } catch (err) {
+      if (err.name !== 'NotAllowedError') {
+        setNote(`Screen share error: ${err.message}`);
+      }
+    }
+  }, [isSharingScreen, stopScreenShare, media.audioEnabled, signalling.available]);
+
+  /* --- chat ------------------------------------------------------------------- */
+  
+  const sendChat = useCallback(
+    async (text) => {
+      if (!transportRef.current) throw new Error('Chat transport unavailable');
+      const clientMessageId = globalThis.crypto?.randomUUID?.();
+      if (!clientMessageId) throw new Error('This browser cannot safely send chat messages');
+      const message = await transportRef.current.sendChat(text, clientMessageId);
+      appendChatMessage(message);
+      return message;
+    },
+    [appendChatMessage]
+  );
+
+  const clearUnreadChat = useCallback(() => {
+    setUnreadChatCount(0);
+  }, []);
+
+  /* --- reactions -------------------------------------------------------------- */
+  const sendReaction = useCallback((emoji) => {
+    if (transportRef.current) {
+      transportRef.current.sendReaction(emoji);
+    }
+  }, []);
+
+  /* --- recording -------------------------------------------------------------- */
+  const startRecording = useCallback(async () => {
+    if (recordingStatus === 'recording') return false;
+    
+    try {
+      if (typeof window.MediaRecorder === 'undefined') {
+        setNote('Recording is not supported in this browser');
+        return false;
+      }
+
+      // Collect available audio and video tracks to record (local + remote)
+      const tracksToRecord = [];
+
+      // Video: prefer screenStream if sharing, else local camera if available
+      if (screenStreamRef.current && screenStreamRef.current.getVideoTracks().length > 0) {
+        tracksToRecord.push(screenStreamRef.current.getVideoTracks()[0]);
+      } else if (media.stream && media.stream.getVideoTracks().length > 0) {
+        tracksToRecord.push(media.stream.getVideoTracks()[0]);
+      }
+
+      // Audio: local mic track
+      if (media.stream && media.stream.getAudioTracks().length > 0) {
+        tracksToRecord.push(media.stream.getAudioTracks()[0]);
+      }
+
+      // Also gather remote peer audio tracks if any
+      const peerList = peersRef.current?.peers ?? [];
+      peerList.forEach((p) => {
+        if (p.remoteStream) {
+          p.remoteStream.getAudioTracks().forEach((at) => {
+            if (at.enabled && at.readyState === 'live') {
+              tracksToRecord.push(at);
+            }
+          });
+        }
+      });
+
+      let recordStream = null;
+
+      if (tracksToRecord.length > 0) {
+        recordStream = new MediaStream(tracksToRecord);
+      } else if (navigator.mediaDevices?.getDisplayMedia) {
+        // Fallback: prompt screen/tab with system audio capture if no local devices
+        try {
+          recordStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+          });
+        } catch {
+          // cancelled
+        }
+      }
+
+      if (!recordStream || recordStream.getTracks().length === 0) {
+        setNote('No active camera, microphone, or screen found to record');
+        return false;
+      }
+
+      // Prevent multiple simultaneous recordings
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        setNote('A recording is already in progress');
+        return false;
+      }
+
+      recordedChunksRef.current = [];
+      
+      // Try different MIME types for browser compatibility
+      const mimeTypes = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+        'video/mp4'
+      ];
+      
+      let selectedMimeType = null;
+      for (const mimeType of mimeTypes) {
+        if (MediaRecorder.isTypeSupported(mimeType)) {
+          selectedMimeType = mimeType;
+          break;
+        }
+      }
+
+      const recorder = selectedMimeType
+        ? new MediaRecorder(recordStream, { mimeType: selectedMimeType })
+        : new MediaRecorder(recordStream);
+      
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          recordedChunksRef.current.push(e.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        try {
+          if (recordedChunksRef.current.length === 0) {
+            setNote('Recording completed but no data was captured');
+            return;
+          }
+
+          const blob = new Blob(recordedChunksRef.current, { type: selectedMimeType });
+          const url = URL.createObjectURL(blob);
+          const timestamp = new Date().toISOString().slice(0, 19).replace(/:/g, '-');
+          const extension = selectedMimeType.includes('mp4') ? 'mp4' : 'webm';
+          const filename = `meetflow-${code}-${timestamp}.${extension}`;
+          
+          // Create download link
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          
+          // Cleanup
+          setTimeout(() => {
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+          }, 100);
+
+          setNote(`Recording saved as ${filename}`);
+        } catch (error) {
+          setNote(`Failed to save recording: ${error.message}`);
+        }
+      };
+
+      recorder.onerror = (event) => {
+        setNote(`Recording error: ${event.error?.message || 'Unknown error'}`);
+        setRecordingStatus('idle');
+        mediaRecorderRef.current = null;
+      };
+
+      recorder.start(1000); // Collect data every second
+      mediaRecorderRef.current = recorder;
+      setRecordingStatus('recording');
+      setRecordingDuration(0);
+      
+      recordingTimerRef.current = setInterval(() => {
+        setRecordingDuration((d) => d + 1);
+      }, 1000);
+
+      transportRef.current?.sendRecordingStatus('started');
+      return true;
+    } catch (error) {
+      setNote(`Failed to start recording: ${error.message}`);
+      setRecordingStatus('idle');
+      return false;
+    }
+  }, [code, media.stream, recordingStatus]);
+
+  const stopRecording = useCallback(() => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch (error) {
+        setNote(`Error stopping recording: ${error.message}`);
+      }
+      mediaRecorderRef.current = null;
+    }
+    
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    
+    setRecordingStatus('idle');
+    setRecordingDuration(0);
+    transportRef.current?.sendRecordingStatus('stopped');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current = null;
+      }
+    };
+  }, []);
 
   return {
     PHASE,
@@ -640,5 +1061,33 @@ export function useRoom({ code, intent = {} }) {
     reconnect,
     toggleVideo,
     toggleAudio,
+    // New capabilities:
+    messages,
+    unreadChatCount,
+    clearUnreadChat,
+    sendChat,
+    chatLoading,
+    chatError,
+    loadChatHistory: loadChatHistoryInternal,
+    reactions,
+    sendReaction,
+    isSharingScreen,
+    screenStream,
+    startScreenShare,
+    stopScreenShare,
+    recordingStatus,
+    recordingDuration,
+    startRecording,
+    stopRecording,
+    
+    // Phase 8 Moderation
+    isLocked,
+    permissions,
+    removedReason,
+    updateSettings,
+    lockMeeting,
+    endMeeting,
+    removeParticipant,
+    muteParticipant,
   };
 }

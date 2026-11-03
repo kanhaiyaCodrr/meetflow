@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 
 import { Alert } from '../components/ui/Alert';
@@ -8,7 +8,14 @@ import { Icon } from '../components/ui/Icon';
 import { PeerTile } from '../components/room/PeerTile';
 import { RoomControls } from '../components/room/RoomControls';
 import { SelfTile } from '../components/room/SelfTile';
+import { ChatPanel } from '../components/room/ChatPanel';
+import { ParticipantsPanel } from '../components/room/ParticipantsPanel';
+import { ReactionsOverlay } from '../components/room/ReactionsOverlay';
+import { MeetingSettingsPanel } from '../components/room/MeetingSettingsPanel';
+import { DeviceSettingsPanel } from '../components/room/DeviceSettingsPanel';
 import { useRoom } from '../hooks/useRoom';
+import { useSpeaking } from '../hooks/useSpeaking';
+import { useMediaSink } from '../hooks/useMediaSink';
 
 /**
  * The call itself: two people, their media flowing directly between the two
@@ -31,6 +38,37 @@ export function MeetingRoomPage() {
   const intent = location.state ?? null;
   const room = useRoom({ code, intent: intent ?? {} });
   const [leaving, setLeaving] = useState(false);
+  const [activePanel, setActivePanel] = useState(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPresentationFullWidth, setIsPresentationFullWidth] = useState(false);
+  const media = room.media;
+  const localIsSpeaking = useSpeaking(media?.stream, { enabled: Boolean(media?.audioEnabled && media?.audioAvailable) });
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().then(() => {
+        setIsFullscreen(true);
+        setIsPresentationFullWidth(true);
+      }).catch(() => {});
+    } else {
+      document.exitFullscreen?.().then(() => {
+        setIsFullscreen(false);
+        setIsPresentationFullWidth(false);
+      }).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      const isFs = Boolean(document.fullscreenElement);
+      setIsFullscreen(isFs);
+      if (!isFs) {
+        setIsPresentationFullWidth(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
 
   // The lobby is where a name and a device choice are made. Arriving here without
   // them (a typed URL, an old bookmark) has no legitimate answer to invent, so the
@@ -55,35 +93,18 @@ export function MeetingRoomPage() {
   }
 
   if (room.phase === room.PHASE.LEFT) {
-    return <LeftPanel room={room} onRejoin={room.join} />;
+    return <LeftPanel room={room} onRejoin={room.join} removedReason={room.removedReason} />;
   }
 
   if (room.phase === room.PHASE.REFUSED || room.phase === room.PHASE.UNAVAILABLE) {
     return <RefusalPanel room={room} code={code} onRetry={room.join} />;
   }
 
-  const media = room.media;
-  // "Am I on my own in here" is the roster's answer, not the connections': a peer can
-  // be listed by the server with no connection open (a browser without WebRTC, an ICE
-  // configuration this browser refuses), and telling that person they are alone would
-  // be a sentence the meeting contradicts one line later.
   const alone = room.roster.length <= 1;
-  const blockedPeer = room.peers.find((peer) => peer.state === 'failed');
   const meetingCode = room.meeting?.code ?? code;
-  const capacity = room.meeting?.capacity ?? null;
-  /* Seated but unreachable, which since Phase 7 is a state a call can genuinely be in: their
-     socket dropped, their seat did not. Naming it is what stops "nobody answers" from reading as
-     "nobody is home", and the roster's own count is what makes the sentence true. */
-  const waitingFor = room.unreachable ?? [];
-  /* The grid is sized by the number of tiles, because 16:9 at two across already spends most of a
-     laptop's height. Height gives way per row — never width, which is what the aspect ratio is
-     protecting — and past four participants a third column costs less scrolling than a fourth row.
-     The self tile stays a picture-in-picture exactly as long as it is not needed in the grid. */
   const tileCount = room.peers.length + (alone ? 1 : 0);
-  const gridCols = tileCount <= 1 ? 'sm:grid-cols-1' : tileCount <= 4 ? 'sm:grid-cols-2' : 'sm:grid-cols-3';
-  const tileHeight = tileCount > 2 ? 'max-h-[38vh]' : 'max-h-[62vh]';
-  const peerNames = (list, limit = 2) =>
-    list.length <= limit ? list.join(' and ') : `${list.slice(0, limit).join(', ')} and ${list.length - limit} more`;
+  const gridCols = tileCount <= 1 ? 'grid-cols-1' : tileCount <= 4 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-2 sm:grid-cols-3';
+
   const leave = async () => {
     setLeaving(true);
     try {
@@ -92,114 +113,192 @@ export function MeetingRoomPage() {
       setLeaving(false);
     }
   };
+  const isHost = room.self?.role === 'HOST' || (room.meeting?.hostId && room.self?.userId === room.meeting?.hostId);
+  const remoteScreenPeer = room.peers.find((p) => p.isSharingScreen && p.remoteStream);
+  const isAnyoneSharing = room.isSharingScreen || Boolean(remoteScreenPeer);
+  const activeScreenStream = room.isSharingScreen ? room.screenStream : remoteScreenPeer?.remoteStream;
 
   return (
-    <div className="space-y-3 py-1">
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold tracking-tight">{room.meeting?.title ?? 'Your meeting'}</h1>
-        <span className="code-chip">{meetingCode}</span>
-        <Badge tone={room.peerCount > 0 ? (room.receivingCount > 0 ? 'ok' : 'warn') : 'neutral'}>
-          {room.roster.length} {room.roster.length === 1 ? 'person' : 'people'}
-        </Badge>
-      </header>
-
-      {room.offline ? (
-        <Alert tone="warning" title="Reconnecting to the server">
-          Your call keeps running while this reaches MeetFlow again — a lost seat is what ends a call, not a lost page.
-        </Alert>
-      ) : null}
-
-      {room.note ? (
-        <Alert tone="info" title="Reduced connectivity">
-          {room.note}
-        </Alert>
-      ) : null}
-
-      {/* Someone who skipped the check is *in* a call with nothing on. Saying so is
-          the difference between a quiet participant and one who believes they are
-          being seen: the control below really does start the devices, from this
-          state, because there is no stream to enable until it is asked for. */}
-      {room.skipCheck ? (
-        <Alert tone="warning" title="Your camera and microphone were never checked">
-          Skipping the device check joins the call with both devices off. Nobody can see or hear you until you turn them on below.
-        </Alert>
-      ) : null}
-
-      {!room.webRtcSupported ? (
-        <Alert tone="error" title="This browser cannot open a call">
-          Your seat in this meeting is held, but no peer connection can be created here — this browser has no WebRTC. Opening the same
-          link in a current Chrome, Firefox, Edge or Safari is what will let them see and hear you.
-        </Alert>
-      ) : null}
-
-      {media.failure ? (
-        <Alert tone="warning" title={media.failure.title}>
-          {media.failure.hint} You are still in the meeting; others can hear or see nothing until a device works.
-        </Alert>
-      ) : null}
-
-      <section className="relative" aria-label="Participants">
-        {/*
-          The tiles keep 16:9 and give up height, never width: a minimum height in
-          pixels is the one thing this grid cannot have, because a row that must be
-          220px tall at 16:9 is 391px wide and a phone column is narrower than that.
-          Measured on a 390px viewport: the picture overflowed by 53px.
-        */}
-        <div className={`grid gap-2 ${gridCols}`}>
-          {room.peers.map((peer) => (
-            <div key={peer.id} className={`aspect-video ${tileHeight} min-h-[120px]`}>
-              <PeerTile peer={peer} />
-            </div>
-          ))}
-
-          {alone ? (
-            <div className={`aspect-video ${tileHeight} min-h-[120px]`}>
-              <SelfTile media={media} displayName={intent.displayName} />
-            </div>
-          ) : null}
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink select-none">
+      {/* Top Header Bar - Minimal Google Meet style */}
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-border-subtle bg-surface px-3 sm:px-6">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
+            <Icon name="logo" size={18} />
+          </span>
+          <h1 className="truncate text-xs sm:text-sm font-semibold tracking-tight text-ink">
+            {room.meeting?.title ?? 'Your meeting'}
+          </h1>
+          <span className="hidden sm:inline-block rounded-md border border-border-strong bg-surface-raised px-2.5 py-0.5 font-mono text-xs text-ink-muted">
+            {meetingCode}
+          </span>
         </div>
 
-        {/* A call always shows you yourself — small, and out of the way once there
-            is somebody else's picture to look at. */}
-        {!alone ? (
-          <div className="absolute bottom-3 right-3 h-24 w-40 shadow-lg ring-2 ring-surface-raised sm:h-28 sm:w-48">
-            <SelfTile media={media} displayName={intent.displayName} compact />
-          </div>
-        ) : null}
-      </section>
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {room.recordingStatus === 'recording' && (
+            <div className="flex items-center gap-1.5 sm:gap-2 rounded-full bg-danger/10 border border-danger/30 pl-2 sm:pl-2.5 pr-1.5 py-1 text-[11px] sm:text-xs font-semibold text-danger">
+              <span className="flex items-center gap-1.5 animate-pulse">
+                <span className="h-2 w-2 rounded-full bg-danger" />
+                REC {Math.floor(room.recordingDuration / 60)}:{(room.recordingDuration % 60).toString().padStart(2, '0')}
+              </span>
+              <button
+                type="button"
+                onClick={room.stopRecording}
+                title="Stop recording"
+                className="flex items-center justify-center h-5 w-5 rounded-full bg-danger text-white hover:bg-danger/80 transition-colors ml-1"
+                aria-label="Stop recording"
+              >
+                <span className="h-2 w-2 rounded-xs bg-white" />
+              </button>
+            </div>
+          )}
+          <span className="rounded-full bg-surface-raised border border-border-subtle px-2 sm:px-3 py-1 text-[11px] sm:text-xs font-medium text-ink-muted">
+            {room.roster.length} <span className="hidden sm:inline">{room.roster.length === 1 ? 'participant' : 'participants'}</span>
+          </span>
+        </div>
+      </header>
 
-      {alone ? (
-        <p className="text-center text-[13px] text-ink-muted" role="status">
-          You are the only one here. Give the code <span className="font-mono text-ink">{meetingCode}</span> to the people you
-          want to talk to — their link opens the same room{capacity ? `, and up to ${capacity} of you can be in it at a time` : ''}.
-        </p>
-      ) : blockedPeer ? (
-        <p className="text-center text-[13px] text-warning" role="status">
-          The connection to {blockedPeer.displayName || 'the other participant'} could not be opened
-          {blockedPeer.note ? `: ${blockedPeer.note}` : ''}. Retry from the bar below, or leave and join again.
-        </p>
-      ) : waitingFor.length > 0 ? (
-        <p className="text-center text-[13px] text-ink-muted" role="status">
-          {peerNames(waitingFor, 1)} {waitingFor.length === 1 ? 'is' : 'are'} still in this meeting, but their browser is not
-          connected. Their seat is safe and this clears the moment their connection returns.
-        </p>
-      ) : room.connectedCount === 0 ? (
-        <p className="text-center text-[13px] text-ink-muted" role="status">
-          Connecting to {peerNames(room.peers.map((peer) => peer.displayName).filter(Boolean), 1) || 'the other participant'}
-          {room.peerCount > 1 ? ` and ${room.peerCount - 1} more` : ''}…
-        </p>
-      ) : (
-        <p className="flex items-center justify-center gap-1.5 text-center text-[12.5px] text-success" role="status">
-          <Icon name="check" size={13} />
-          {room.receivingCount > 0
-            ? room.peerCount > 1
-              ? `Audio and video are flowing from ${room.receivingCount} of ${room.peerCount}`
-              : 'Audio and video are flowing'
-            : 'Connected — no media has arrived yet'}
-        </p>
-      )}
+      {/* Main Video Stage & Side Panel - No scrollbars */}
+      <div className={`relative flex flex-1 min-h-0 w-full overflow-hidden ${isAnyoneSharing ? 'p-1 sm:p-2 gap-2 sm:gap-3' : 'p-2 sm:p-4 gap-3'}`}>
+        {/* Video Tiles Grid / Spotlight Screen Share */}
+        <div className="flex-1 min-h-0 min-w-0 flex items-center justify-center relative overflow-hidden">
+          {isAnyoneSharing && activeScreenStream ? (
+            /* Screen Share Spotlight Layout: Main Presentation + Right Stack Rail */
+            <div className="flex h-full w-full flex-col lg:flex-row gap-2 sm:gap-3 overflow-hidden">
+              {/* Main Presentation Screen: Deep black seamless cinema frame */}
+              <div className="flex-1 min-h-0 min-w-0 h-full w-full flex items-center justify-center bg-black rounded-xl sm:rounded-2xl overflow-hidden relative shadow-2xl transition-all duration-300">
+                <ScreenSharePlayer stream={activeScreenStream} />
 
-      <div className="flex justify-center pt-1">
+                {/* Bottom-Right Fullscreen Toggle Icon Button */}
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  className="absolute bottom-3 right-3 flex h-9 w-9 items-center justify-center rounded-lg bg-black/60 hover:bg-black/90 text-white border border-white/20 shadow-lg backdrop-blur-md transition-all hover:scale-110 z-20 cursor-pointer select-none"
+                  title={isFullscreen ? 'Exit full screen' : 'Full screen'}
+                  aria-label={isFullscreen ? 'Exit full screen' : 'Full screen'}
+                >
+                  <Icon name={isFullscreen ? 'fullscreenExit' : 'fullscreen'} size={18} />
+                </button>
+              </div>
+
+              {/* Right Side Rail: Admin + Participants in a neat vertical stack (hidden if full width) */}
+              {!isPresentationFullWidth && !isFullscreen && (
+                <div className="w-full lg:w-64 xl:w-72 shrink-0 flex lg:flex-col gap-2.5 overflow-x-auto lg:overflow-y-auto no-scrollbar max-h-44 lg:max-h-full transition-all duration-300">
+                  {/* Local Webcam Tile */}
+                  <div className="h-32 sm:h-36 lg:h-44 w-48 sm:w-52 lg:w-full shrink-0 flex items-center justify-center">
+                    <SelfTile
+                      media={media}
+                      displayName={intent.displayName}
+                      isHost={isHost}
+                      compact
+                    />
+                  </div>
+
+                  {/* Remote Participants Stack (excluding remote presenter if present) */}
+                  {room.peers
+                    .filter((peer) => !remoteScreenPeer || peer.id !== remoteScreenPeer.id)
+                    .map((peer) => (
+                      <div key={peer.id} className="h-32 sm:h-36 lg:h-44 w-48 sm:w-52 lg:w-full shrink-0 flex items-center justify-center">
+                        <PeerTile peer={peer} compact />
+                      </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Standard Grid Layout */
+            <section className="relative h-full w-full flex items-center justify-center" aria-label="Participants">
+              <div className={`w-full h-full max-h-full flex items-center justify-center gap-3 ${gridCols}`}>
+                {room.peers.map((peer) => (
+                  <div key={peer.id} className="relative h-full w-full max-h-full min-h-0 flex items-center justify-center overflow-hidden">
+                    <PeerTile peer={peer} />
+                  </div>
+                ))}
+
+                <ReactionsOverlay reactions={room.reactions} />
+
+                {alone ? (
+                  <div className="relative h-full w-full max-h-[calc(100vh-140px)] flex items-center justify-center overflow-hidden">
+                    <SelfTile
+                      media={media}
+                      displayName={intent.displayName}
+                      isHost={isHost}
+                      screenStream={room.screenStream}
+                      isSharingScreen={room.isSharingScreen}
+                    />
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Picture-in-picture for self when others are present */}
+              {!alone ? (
+                <div className="absolute top-2 right-2 sm:top-auto sm:bottom-3 sm:right-3 h-24 w-36 sm:h-32 sm:w-48 lg:h-36 lg:w-56 rounded-xl overflow-hidden shadow-2xl ring-2 ring-surface-raised z-20 transition-all">
+                  <SelfTile
+                    media={media}
+                    displayName={intent.displayName}
+                    compact
+                    isHost={isHost}
+                    screenStream={room.screenStream}
+                    isSharingScreen={room.isSharingScreen}
+                  />
+                </div>
+              ) : null}
+            </section>
+          )}
+        </div>
+
+        {/* Side Drawers (Chat, Participants, Settings) */}
+        {activePanel && (
+          <aside className="fixed inset-0 sm:inset-y-0 sm:right-0 w-full sm:w-88 sm:relative shrink-0 h-full rounded-none sm:rounded-2xl overflow-hidden border-l sm:border border-border-subtle bg-surface shadow-2xl z-50 sm:z-40 transition-all flex flex-col">
+            {activePanel === 'chat' && (
+              <ChatPanel
+                messages={room.messages}
+                onSendMessage={room.sendChat}
+                selfName={intent.displayName}
+                onClose={() => setActivePanel(null)}
+                chatLoading={room.chatLoading}
+                chatError={room.chatError}
+                canChat={room.permissions?.canChat ?? room.meeting?.permissions?.canChat ?? true}
+                isHost={isHost}
+              />
+            )}
+            {activePanel === 'participants' && (
+              <ParticipantsPanel
+                roster={room.roster}
+                peers={room.peers}
+                self={room.self}
+                hostId={room.meeting?.hostId}
+                media={media}
+                isHost={isHost}
+                localIsSpeaking={localIsSpeaking}
+                onRemoveParticipant={room.removeParticipant}
+                onMuteParticipant={room.muteParticipant}
+                onEndMeeting={room.endMeeting}
+                onClose={() => setActivePanel(null)}
+              />
+            )}
+            {activePanel === 'devices' && (
+              <DeviceSettingsPanel
+                media={media}
+                onClose={() => setActivePanel(null)}
+              />
+            )}
+            {activePanel === 'meetingSettings' && (
+              <MeetingSettingsPanel
+                meeting={room.meeting}
+                isHost={isHost}
+                isLocked={room.isLocked}
+                onUpdateSettings={room.updateSettings}
+                onLockMeeting={room.lockMeeting}
+                onClose={() => setActivePanel(null)}
+              />
+            )}
+          </aside>
+        )}
+      </div>
+
+      {/* Floating Bottom Action Bar - Google Meet style */}
+      <footer className={`relative z-40 min-h-[96px] sm:min-h-0 sm:h-20 shrink-0 border-t border-border-subtle bg-surface px-2 sm:px-4 py-2 sm:py-0 items-center justify-center ${activePanel ? 'hidden sm:flex' : 'flex'}`}>
         <RoomControls
           media={media}
           onToggleVideo={room.toggleVideo}
@@ -208,63 +307,26 @@ export function MeetingRoomPage() {
           onLeave={leave}
           leaving={leaving}
           canReconnect={room.peerCount > 0}
+          isSharingScreen={room.isSharingScreen}
+          onToggleScreenShare={room.startScreenShare}
+          unreadChatCount={room.unreadChatCount}
+          activePanel={activePanel}
+          onTogglePanel={(panel) => {
+            setActivePanel((curr) => (curr === panel ? null : panel));
+            if (panel === 'chat') room.clearUnreadChat();
+          }}
+          onSendReaction={room.sendReaction}
+          isHost={isHost}
+          isLocked={room.isLocked}
+          permissions={room.permissions ?? room.meeting?.permissions}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          recordingStatus={room.recordingStatus}
+          recordingDuration={room.recordingDuration}
+          onStartRecording={room.startRecording}
+          onStopRecording={room.stopRecording}
         />
-      </div>
-
-      <details className="mx-auto max-w-md text-[12px] text-ink-faint">
-        <summary className="cursor-pointer select-none py-1">Call details</summary>
-        <dl className="grid gap-2 border-t border-border-subtle px-1 pt-2 sm:grid-cols-3">
-          <Field label="Meeting">{room.meeting?.title}</Field>
-          <Field label="Code" mono>
-            {meetingCode}
-          </Field>
-          <Field label="You">{intent.displayName}</Field>
-          {room.peers.map((peer) => (
-            <Field key={peer.id} label={peer.displayName}>
-              {peer.state}
-              {peer.stats?.videoBytes ? ` · ${kb(peer.stats.videoBytes)} in` : ''}
-              {peer.stats?.rttMs != null ? ` · ${peer.stats.rttMs} ms` : ''}
-            </Field>
-          ))}
-        </dl>
-      </details>
-
-      {import.meta.env.DEV ? <DevCallDiagnostics room={room} /> : null}
-    </div>
-  );
-}
-
-/**
- * Developer-only: the numbers that prove media moved, read from `getStats`. Gated by
- * `import.meta.env.DEV` so it is stripped from a production build rather than hidden
- * by styling — a byte counter is a debugging instrument, not a product feature.
- */
-/** Kilobytes, rounded down — the DEV line is a sanity check, not a meter. */
-function kb(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 kB';
-  return `${(bytes / 1024).toFixed(0)} kB`;
-}
-
-function DevCallDiagnostics({ room }) {
-  /* One line per peer, because with a mesh "is media flowing" is no longer one question — and a
-     readout that answers it for `peers[0]` only is how a partially connected call gets reported as
-     working. Every figure here is `getStats` on that peer's own connection. */
-  return (
-    <div className="space-y-1 rounded-lg bg-surface-raised px-3 py-2 font-mono text-[11px] text-ink-faint" data-dev="call-diagnostics">
-      <p>
-        webrtc: {room.webRtcSupported ? 'supported' : 'unavailable'} · signalling: {room.signalling.kind ?? 'none'}
-        {room.signalling.kind && !room.signalling.available ? ' (not admitted)' : ''} · peers: {room.peerCount} (
-        {room.connectedCount} connected) · reachable: {room.peerCount}/{room.peerCount + (room.unreachable?.length ?? 0)} ·
-        seat: {room.beatAt ? 'live' : '—'}
-      </p>
-      {room.peers.map((peer) => (
-        <p key={peer.id} data-dev={`peer-${peer.id.slice(0, 8)}`}>
-          {peer.displayName || 'Guest'} · {peer.state} · {peer.micOn === false ? 'mic off' : peer.micOn ? 'mic on' : 'mic ?'} ·{' '}
-          {peer.camOn === false ? 'cam off' : peer.camOn ? 'cam on' : 'cam ?'} · video in:{' '}
-          {peer.stats ? kb(peer.stats.videoBytes) : '—'} / {peer.stats?.framesDecoded ?? 0} frames · audio in:{' '}
-          {peer.stats ? kb(peer.stats.audioBytes) : '—'}
-        </p>
-      ))}
+      </footer>
     </div>
   );
 }
@@ -320,14 +382,20 @@ function RefusalPanel({ room, code, onRetry }) {
   );
 }
 
-function LeftPanel({ room, onRejoin }) {
+function LeftPanel({ room, onRejoin, removedReason }) {
+  const isRemoved = removedReason === 'REMOVED_BY_HOST';
+  const isEnded = removedReason === 'ENDED_BY_HOST';
+
   return (
     <div className="mx-auto max-w-lg space-y-4 py-6">
-      <Panel title="You left the call" icon="check">
+      <Panel title={isRemoved ? 'Removed from meeting' : isEnded ? 'Meeting ended' : 'You left the call'} icon={isRemoved ? 'alert' : 'check'}>
         <div className="space-y-4">
           <p className="text-[13px] text-ink-muted">
-            Your seat was released
-            {room.meeting?.status === 'ENDED' ? ', and the meeting ended when the room emptied.' : ' for whoever else was in it.'}
+            {isRemoved
+              ? 'The host removed you from this meeting.'
+              : isEnded
+              ? 'The host ended this meeting for all participants.'
+              : `Your seat was released${room.meeting?.status === 'ENDED' ? ', and the meeting ended when the room emptied.' : ' for whoever else was in it.'}`}
           </p>
           <dl className="grid gap-3 text-[13px] sm:grid-cols-2">
             <Field label="Meeting">{room.meeting?.title}</Field>
@@ -336,12 +404,16 @@ function LeftPanel({ room, onRejoin }) {
             </Field>
           </dl>
           <div className="flex flex-wrap gap-2">
-            <Button size="lg" onClick={onRejoin}>
-              Rejoin
-            </Button>
-            <Button size="lg" variant="secondary" to={`/meet/${room.meeting?.code}`} as={Link} replace>
-              Device check
-            </Button>
+            {!isRemoved && !isEnded && (
+              <Button size="lg" onClick={onRejoin}>
+                Rejoin
+              </Button>
+            )}
+            {!isRemoved && !isEnded && (
+              <Button size="lg" variant="secondary" to={`/meet/${room.meeting?.code}`} as={Link} replace>
+                Device check
+              </Button>
+            )}
             <Button size="lg" variant="ghost" to="/dashboard" as={Link}>
               Your meetings
             </Button>
@@ -349,5 +421,19 @@ function LeftPanel({ room, onRejoin }) {
         </div>
       </Panel>
     </div>
+  );
+}
+
+function ScreenSharePlayer({ stream }) {
+  const videoRef = useMediaSink(stream);
+
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted
+      className="h-full w-full object-cover bg-black"
+    />
   );
 }

@@ -1,43 +1,48 @@
 import { Icon } from '../ui/Icon';
-import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useState } from 'react';
 
 import { cn } from '../../utils/cn';
-import { useServerStatus } from '../../hooks/useServerStatus';
 import { useAuth } from '../../hooks/useAuth';
 import { Button } from '../ui/Button';
 import { initialsFromName } from '../../utils/displayName';
 
-// The Diagnostics link and the connection pill are development tools: a user on
-// a production build has neither, because they cannot act on either. Gated on
-// import.meta.env.DEV rather than a runtime flag so the markup never ships.
-const IS_DEV = import.meta.env.DEV;
-
 const NAV = [
   { to: '/', label: 'MeetFlow', end: true },
-  ...(IS_DEV ? [{ to: '/diagnostics', label: 'Diagnostics' }] : []),
 ];
 
-/** App-wide chrome: header, connection status, main slot, footer. */
+/** App-wide chrome: header, main slot, footer. */
 export function AppShell({ children }) {
+  const location = useLocation();
+  const isRoom = location.pathname.includes('/room');
+
+  if (isRoom) {
+    return (
+      <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink">
+        <main id="main" className="h-full w-full flex flex-col overflow-hidden">
+          {children}
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-full flex-col">
       <Header />
       <main id="main" className="mx-auto w-full max-w-6xl flex-1 px-4 pb-20 pt-8 sm:px-6 lg:px-8">
         {children}
       </main>
-      {IS_DEV ? <Footer /> : null}
+      <Footer />
     </div>
   );
 }
 
 function Header() {
-  const { status, isStale } = useServerStatus();
   const { isAuthenticated: authed, user } = useAuth();
 
   return (
     <header className="sticky top-0 z-30 border-b border-border-subtle bg-canvas/85 backdrop-blur-md">
-      /*
+      {/*
        * `min-w-0` on the row and on the right-hand cluster is what lets the name
        * truncate instead of pushing the header wider than the viewport, and the two
        * clusters below appear at `lg` rather than `sm` because measured on a 768px
@@ -45,14 +50,14 @@ function Header() {
        * labelled button needed 815px: the header was the one thing on the room page
        * that overflowed. In between, the second row further down already carries the
        * links, which is what it does on a phone.
-       */
+       */}
       <div className="mx-auto flex h-16 w-full max-w-6xl items-center gap-4 px-4 sm:px-6 lg:px-8">
         <NavLink to="/" className="flex items-center gap-2.5 rounded-md" aria-label="MeetFlow home">
           <span className="grid h-9 w-9 place-items-center rounded-lg bg-accent-soft text-accent ring-1 ring-accent/30">
             <Icon name="logo" size={20} />
           </span>
           <span className="text-[17px] font-semibold tracking-tight text-ink">
-            Meet<span className="text-accent">Flow</span>
+            Our<span className="text-accent">Talk</span>
           </span>
         </NavLink>
 
@@ -75,7 +80,6 @@ function Header() {
         </nav>
 
         <div className="ml-auto flex min-w-0 items-center gap-2">
-          {IS_DEV ? <ConnectionBadge status={status} isStale={isStale} /> : null}
           {authed ? <AccountChip name={user?.name} /> : <SignInLinks />}
         </div>
       </div>
@@ -153,26 +157,6 @@ function SignInLinks() {
   );
 }
 
-function ConnectionBadge({ status, isStale }) {
-  const map = {
-    checking: { tone: 'text-ink-muted', dot: 'bg-ink-faint', label: 'Checking API…' },
-    online: { tone: 'text-success', dot: 'bg-success', label: 'API connected' },
-    degraded: { tone: 'text-warning', dot: 'bg-warning', label: 'API up, DB down' },
-    offline: { tone: 'text-danger', dot: 'bg-danger', label: 'API unreachable' },
-  };
-  const view = map[status] ?? map.checking;
-
-  return (
-    <span
-      title={isStale ? 'Result is older than 30s — open Diagnostics to re-check' : undefined}
-      className="inline-flex items-center gap-2 rounded-full border border-border-subtle bg-surface px-3 py-1.5 text-xs font-medium"
-    >
-      <span className={cn('h-2 w-2 rounded-full', view.dot, status === 'checking' && 'animate-pulse')} />
-      <span className={cn(view.tone, 'hidden lg:inline')}>{view.label}</span>
-    </span>
-  );
-}
-
 /** The footer states what this build *is*, so it cannot drift behind the roadmap. */
 function year() {
   return new Date().getFullYear();
@@ -182,8 +166,8 @@ function Footer() {
   return (
     <footer className="border-t border-border-subtle py-6">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-1 px-4 text-xs text-ink-faint sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
-        <p>MeetFlow — meetings from a link, on React, Express and MySQL.</p>
-        <p>© {year()} MeetFlow</p>
+        <p>MeetFlow — Secure video meetings for everyone.</p>
+        <p>© {year()} MeetFlow. All rights reserved.</p>
       </div>
     </footer>
   );
