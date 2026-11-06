@@ -30,6 +30,7 @@
 import { io } from 'socket.io-client';
 
 import { accessStore } from '../../../services/accessStore';
+import { apiOrigin } from '../../apiClient';
 
 export const TRANSPORT_KIND = 'socket.io';
 
@@ -76,10 +77,10 @@ export function createSignallingTransport({
 
   if (!supportsSignalling()) return null;
 
-  // Same origin, `/socket.io` — the same rule the REST client already follows (`API_BASE_URL` is
-  // relative), so a deployment that fronts the API behind a proxy gets the websocket for free and
-  // no origin ever needs to be baked into the bundle.
-  const socket = io({
+  // Use explicit backend origin when deployed cross-origin (e.g. Netlify -> Render),
+  // otherwise fallback to same-origin.
+  const socketUrl = import.meta.env.VITE_SOCKET_URL || apiOrigin();
+  const socket = io(socketUrl, {
     path: '/socket.io',
     transports: ['websocket', 'polling'],
     // Callback form, deliberately: socket.io-client's `Socket#onopen` calls `auth(done)` and sends
