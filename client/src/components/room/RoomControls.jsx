@@ -22,8 +22,8 @@ export function RoomControls({
   isHost,
   isLocked,
   permissions,
-  isFullscreen = false,
-  onToggleFullscreen,
+  _isFullscreen = false,
+  _onToggleFullscreen,
   recordingStatus = 'idle',
   recordingDuration = 0,
   onStartRecording,
@@ -31,8 +31,6 @@ export function RoomControls({
 }) {
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
-  const videoUsable = media.videoAvailable;
-  const audioUsable = media.audioAvailable;
   const acquiring = media.requesting;
 
   const canShareScreen = isHost || (permissions?.canShareScreen ?? true);

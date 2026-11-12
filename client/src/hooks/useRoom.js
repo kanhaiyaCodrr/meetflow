@@ -431,7 +431,7 @@ export function useRoom({ code, intent = {} }) {
         setRemovedReason('ENDED_BY_HOST');
         setPhase(PHASE.LEFT);
       },
-      onParticipantRemoved: (event) => {
+      onParticipantRemoved: (_event) => {
         setRemovedReason('REMOVED_BY_HOST');
         setPhase(PHASE.LEFT);
       },
@@ -713,7 +713,7 @@ export function useRoom({ code, intent = {} }) {
       const updated = await meetingService.updateSettings(code, patch);
       setRoom((prev) => prev ? { ...prev, meeting: { ...prev.meeting, ...updated } } : prev);
       return true;
-    } catch (err) {
+    } catch {
       return false;
     }
   }, [code]);
@@ -724,7 +724,7 @@ export function useRoom({ code, intent = {} }) {
       await meetingService.lockMeeting(code, locked);
       setIsLocked(locked);
       return true;
-    } catch (err) {
+    } catch {
       return false;
     }
   }, [code]);
@@ -735,7 +735,7 @@ export function useRoom({ code, intent = {} }) {
       await meetingService.endMeeting(code);
       setPhase(PHASE.LEFT);
       return true;
-    } catch (err) {
+    } catch {
       return false;
     }
   }, [code]);
@@ -745,7 +745,7 @@ export function useRoom({ code, intent = {} }) {
     try {
       await meetingService.removeParticipant(code, participantId);
       return true;
-    } catch (err) {
+    } catch {
       return false;
     }
   }, [code]);
@@ -757,7 +757,7 @@ export function useRoom({ code, intent = {} }) {
       // Immediately reflect in local peer state so UI updates without waiting for socket
       peersRef.current?.setPeerMuted?.(participantId, muted);
       return true;
-    } catch (err) {
+    } catch {
       return false;
     }
   }, [code]);

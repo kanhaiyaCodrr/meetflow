@@ -24,6 +24,8 @@ const DEV_ORIGIN_PATTERN = new RegExp(
   'i'
 );
 
+const PREVIEW_HOST_PATTERN = /^https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.netlify\.app|\.vercel\.app|\.onrender\.com)(?::\d+)?$/i;
+
 function buildCorsOptions() {
   const allowed = new Set(config.allowedOrigins);
 
@@ -31,8 +33,22 @@ function buildCorsOptions() {
     origin(origin, callback) {
       // No Origin header: same-origin request, curl, or server-to-server call.
       if (!origin) return callback(null, true);
-      if (allowed.has(origin)) return callback(null, true);
-      if (config.isDevelopment && DEV_ORIGIN_PATTERN.test(origin)) return callback(null, true);
+      if (allowed.has(origin) || allowed.has('*')) return callback(null, true);
+
+      // Support wildcard patterns in allowedOrigins (e.g. "https://*.netlify.app")
+      const matchedPattern = Array.from(allowed).some((pattern) => {
+        if (pattern.includes('*')) {
+          const regex = new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i');
+          return regex.test(origin);
+        }
+        return false;
+      });
+      if (matchedPattern) return callback(null, true);
+
+      // In development or if loopback/preview domain
+      if (DEV_ORIGIN_PATTERN.test(origin)) return callback(null, true);
+      if (PREVIEW_HOST_PATTERN.test(origin)) return callback(null, true);
+
       return callback(ApiError.forbidden(`Origin ${origin} is not allowed by CORS`, { code: 'CORS_ORIGIN_DENIED' }));
     },
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],

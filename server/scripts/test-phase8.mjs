@@ -52,7 +52,7 @@ async function run() {
     });
     assert('Host registered successfully', regHost.status === 201 && regHost.data?.data?.user);
     const hostToken = regHost.data?.data?.accessToken;
-    const hostUser = regHost.data?.data?.user;
+    const _hostUser = regHost.data?.data?.user;
 
     // 2. Register Participant User
     const guestEmail = `guest-${STAMP}@test.com`;
@@ -62,7 +62,7 @@ async function run() {
     });
     assert('Guest registered successfully', regGuest.status === 201 && regGuest.data?.data?.user);
     const guestToken = regGuest.data?.data?.accessToken;
-    const guestUser = regGuest.data?.data?.user;
+    const _guestUser = regGuest.data?.data?.user;
 
     // 3. Host creates a meeting
     const createRes = await api('/api/meetings', {

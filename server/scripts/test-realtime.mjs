@@ -23,6 +23,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -201,7 +202,7 @@ async function main() {
     });
     // A file, not a buffer: a crash mid-run has to leave the server's own log behind to read, which
     // is exactly the evidence an in-memory array loses when the process that collected it dies.
-    const logPath = '/tmp/realtime-test-api.log';
+    const logPath = path.join(os.tmpdir(), 'realtime-test-api.log');
     const logStream = fs.createWriteStream(logPath);
     child.stdout.pipe(logStream);
     child.stderr.pipe(logStream);

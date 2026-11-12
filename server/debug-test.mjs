@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+// debug test script
 
 const base = 'http://127.0.0.1:4000';
 const stamp = Date.now() + '-' + Math.floor(Math.random() * 10000);

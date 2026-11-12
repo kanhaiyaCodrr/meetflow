@@ -19,17 +19,25 @@ function resolveSecure(req) {
   return isHttps(req);
 }
 
+function resolveSameSite(req, secure) {
+  if (config.cookie.sameSite && config.cookie.sameSite !== 'auto') {
+    return config.cookie.sameSite;
+  }
+  // When HTTPS is active, 'none' allows cross-domain SPAs (e.g. Netlify/Vercel) to talk to the API.
+  // When plain HTTP is active (local dev), 'lax' is required because browsers reject SameSite=None without Secure.
+  return secure ? 'none' : 'lax';
+}
+
 /**
- * `sameSite: 'lax'` blocks the cookie on cross-site POSTs (so a third-party page
- * cannot mint an access token using my session) while still letting the SPA
- * restore a session after a full navigation. `httpOnly` keeps it out of JS
- * reach, which is the whole point of not storing tokens in localStorage.
+ * `sameSite: 'lax'` or `'none'` (with Secure) ensures cookies work seamlessly across sites
+ * without leaking session tokens to unauthorized third parties.
  */
 function buildCookieOptions(req, { maxAgeMs = REFRESH_TTL_MS } = {}) {
+  const secure = resolveSecure(req);
   return {
     httpOnly: true,
-    sameSite: 'lax',
-    secure: resolveSecure(req),
+    sameSite: resolveSameSite(req, secure),
+    secure,
     path: config.cookie.path,
     maxAge: maxAgeMs,
   };

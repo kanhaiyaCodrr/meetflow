@@ -17,7 +17,7 @@ export const deviceService = {
         },
         { audioInput: [], videoInput: [], audioOutput: [] }
       );
-    } catch (err) {
+    } catch {
       return { audioInput: [], videoInput: [], audioOutput: [] };
     }
   },

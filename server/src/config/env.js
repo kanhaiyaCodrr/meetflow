@@ -65,6 +65,7 @@ const envSchema = z
     COOKIE_NAME: z.string().min(4).default('meetflow.refresh'),
     COOKIE_PATH: z.string().default('/api/auth'),
     COOKIE_SECURE: z.enum(['auto', 'always', 'never']).default('auto'),
+    COOKIE_SAMESITE: z.enum(['lax', 'strict', 'none', 'auto']).default('auto'),
 
     RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
     RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
@@ -221,6 +222,7 @@ const config = Object.freeze({
     // Only the refresh endpoint reads it, so scoping the cookie to that path
     // keeps it off every other API call (and out of logs for unrelated routes).
     secure: raw.COOKIE_SECURE,
+    sameSite: raw.COOKIE_SAMESITE,
   }),
 
   webrtc: Object.freeze({

@@ -50,7 +50,7 @@ export function DeviceSettingsPanel({ media, onClose }) {
         // Direct stop and replace
         newStream.getTracks().forEach((t) => t.stop());
       }
-    } catch (err) {
+    } catch {
       // Ignore: device may not support the exact constraint
     }
     setApplying(false);
