@@ -68,16 +68,16 @@ export function DevicePreview({ stream, status, videoEnabled, audioEnabled, disp
 
       {/* A mirror of the two toggles, so the picture cannot disagree with the
           buttons underneath it. */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between gap-3 bg-gradient-to-t from-canvas/85 to-transparent px-4 pb-3 pt-8">
-        <p className="truncate text-[13px] font-medium text-ink">{displayName || 'Your name'}</p>
-        <span className="flex shrink-0 items-center gap-1.5 text-[12px] text-ink-muted">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between gap-3 bg-gradient-to-t from-black/75 to-transparent px-4 pb-3 pt-8 text-white">
+        <p className="truncate text-[13px] font-medium text-white">{displayName || 'Your name'}</p>
+        <span className="flex shrink-0 items-center gap-1.5 text-[12px] text-white/80">
           {audioEnabled ? (
             <>
-              <Icon name="mic" size={13} className="text-accent" /> Microphone on
+              <Icon name="mic" size={13} className="text-emerald-400" /> Microphone on
             </>
           ) : (
             <>
-              <Icon name="micOff" size={13} className="text-warning" /> Microphone off
+              <Icon name="micOff" size={13} className="text-red-400" /> Microphone off
             </>
           )}
         </span>

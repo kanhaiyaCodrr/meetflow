@@ -33,12 +33,12 @@ export function SelfTile({
 
   return (
     <figure
-      className={`relative flex h-full w-full min-h-0 max-w-5xl flex-col overflow-hidden rounded-2xl bg-surface-raised ring-inset shadow-md transition-all duration-150 ${
+      className={`relative flex h-full w-full min-h-0 max-w-5xl flex-col overflow-hidden rounded-2xl bg-neutral-900 ring-inset shadow-md transition-all duration-150 ${
         compact ? 'max-w-none shadow-2xl' : 'max-h-[calc(100vh-160px)] aspect-auto sm:aspect-video'
       } ${
         isSpeaking
           ? 'ring-2 ring-success shadow-[0_0_0_2px_rgba(34,197,94,0.35)]'
-          : 'ring-1 ring-border-strong'
+          : 'ring-1 ring-white/10'
       }`}
       aria-label="Your own video"
     >
@@ -50,7 +50,7 @@ export function SelfTile({
         aria-hidden="true"
         className={`h-full w-full flex-1 transition-opacity duration-200 ${
           showVideo ? 'opacity-100' : 'opacity-0'
-        } ${isSharingScreen ? 'object-contain bg-canvas' : '-scale-x-100 object-cover'}`}
+        } ${isSharingScreen ? 'object-contain bg-black' : '-scale-x-100 object-cover'}`}
       />
 
       {!showVideo ? (
@@ -74,16 +74,20 @@ export function SelfTile({
         </div>
       ) : null}
 
-      <figcaption className={`absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-canvas/90 to-transparent px-2.5 py-1.5 ${compact ? 'text-[11.5px]' : 'text-[13px]'}`}>
-        <span className="truncate font-medium text-ink">{displayName || 'You'}</span>
-        {isHost && <Icon name="crown" size={12} className="text-amber-500" title="Host" />}
+      <figcaption
+        className={`absolute bottom-2 left-2 z-10 flex items-center gap-1.5 rounded-lg bg-black/65 px-2 py-0.5 text-white shadow-md backdrop-blur-sm border border-white/10 max-w-[85%] ${
+          compact ? 'text-[11px]' : 'text-xs'
+        }`}
+      >
+        <span className="truncate font-medium text-white">{displayName || 'You'}</span>
+        {isHost && <Icon name="crown" size={12} className="text-amber-400 shrink-0" title="Host" />}
         {isSharingScreen ? (
-          <span className="flex items-center gap-1 text-accent font-medium text-[11px]">
-            <Icon name="screenShare" size={12} />
+          <span className="flex items-center gap-1 text-emerald-400 font-medium text-[10px]">
+            <Icon name="screenShare" size={11} />
             (Your screen)
           </span>
         ) : (
-          <span className="text-ink-faint">(you)</span>
+          <span className="text-white/60 text-[11px]">(you)</span>
         )}
         {isSpeaking && media.audioEnabled ? (
           <span className="ml-auto flex items-end gap-0.5" aria-label="Speaking">
@@ -96,7 +100,7 @@ export function SelfTile({
             ))}
           </span>
         ) : !media.audioEnabled ? (
-          <Icon name="micOff" size={13} className="ml-auto shrink-0 text-warning" />
+          <Icon name="micOff" size={12} className="ml-auto shrink-0 text-red-400" />
         ) : null}
       </figcaption>
     </figure>

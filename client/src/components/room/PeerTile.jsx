@@ -76,7 +76,7 @@ export function PeerTile({ peer, compact = false }) {
 
   return (
     <figure
-      className={`relative flex h-full w-full min-h-0 max-w-5xl flex-col overflow-hidden rounded-2xl bg-surface-raised ring-1 ring-inset ring-border-strong shadow-md transition-all duration-150 ${
+      className={`relative flex h-full w-full min-h-0 max-w-5xl flex-col overflow-hidden rounded-2xl bg-neutral-900 ring-1 ring-inset ring-white/10 shadow-md transition-all duration-150 ${
         compact ? 'max-w-none shadow-2xl' : 'max-h-[calc(100vh-160px)] aspect-auto sm:aspect-video'
       }`}
       aria-busy={peer.state !== 'connected'}
@@ -86,7 +86,7 @@ export function PeerTile({ peer, compact = false }) {
         autoPlay
         playsInline
         aria-label={showVideo ? `Video from ${peer.displayName}` : undefined}
-        className={`h-full w-full flex-1 object-contain bg-canvas transition-opacity duration-200 ${showVideo ? 'opacity-100' : 'opacity-0'}`}
+        className={`h-full w-full flex-1 object-contain bg-black transition-opacity duration-200 ${showVideo ? 'opacity-100' : 'opacity-0'}`}
       />
 
       {!showVideo ? (
@@ -101,20 +101,20 @@ export function PeerTile({ peer, compact = false }) {
       ) : null}
 
       <figcaption
-        className={`absolute inset-x-0 bottom-0 flex items-center gap-2 bg-gradient-to-t from-canvas/90 to-transparent px-3 py-2 ${
-          compact ? 'text-[11.5px]' : 'text-[13px]'
+        className={`absolute bottom-2.5 left-2.5 z-10 flex items-center gap-1.5 rounded-lg bg-black/65 px-2.5 py-1 text-white shadow-md backdrop-blur-sm border border-white/10 max-w-[85%] ${
+          compact ? 'text-[11px]' : 'text-xs'
         }`}
       >
-        <span className="truncate font-medium text-ink">{peer.displayName || 'A participant'}</span>
-        {peer.isHost && <Icon name="crown" size={12} className="text-amber-500" title="Host" />}
-        {micOff ? <Icon name="micOff" size={13} className="text-warning" title="Microphone off" /> : null}
-        {camOff && peer.hasVideo ? <Icon name="videoOff" size={13} className="text-warning" title="Camera off" /> : null}
-        <span className="ml-auto shrink-0 flex items-center gap-1.5">
+        <span className="truncate font-medium text-white">{peer.displayName || 'A participant'}</span>
+        {peer.isHost && <Icon name="crown" size={12} className="text-amber-400 shrink-0" title="Host" />}
+        {micOff ? <Icon name="micOff" size={12} className="text-red-400 shrink-0" title="Microphone off" /> : null}
+        {camOff && peer.hasVideo ? <Icon name="videoOff" size={12} className="text-yellow-400 shrink-0" title="Camera off" /> : null}
+        <span className="ml-1 shrink-0 flex items-center gap-1">
           {peer.hasAudio && <SpeakingIndicator audioLevel={peer.stats?.audioLevel ?? 0} size={compact ? 'sm' : 'md'} />}
           {peer.state === 'connected' ? (
             <ConnectionQualityBadge quality={peer.quality ?? 'good'} stats={peer.stats} size="sm" />
           ) : (
-            <span className="text-ink-muted text-[10px]">{compact ? null : label}</span>
+            <span className="text-white/70 text-[10px]">{compact ? null : label}</span>
           )}
         </span>
       </figcaption>

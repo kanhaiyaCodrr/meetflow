@@ -433,7 +433,7 @@ function ScreenSharePlayer({ stream }) {
       autoPlay
       playsInline
       muted
-      className="h-full w-full object-cover bg-black"
+      className="h-full w-full object-contain bg-black"
     />
   );
 }
